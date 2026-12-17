@@ -6,7 +6,6 @@ import {
   IconSearch,
   IconSun,
   IconTerminal2,
-  IconTicket,
 } from "@tabler/icons-react";
 import { Command } from "cmdk";
 import { useEffect } from "react";
@@ -23,7 +22,6 @@ export interface CommandPaletteProps {
   onSelectTask: (taskKey: string) => void;
   onSelectThread: (threadId: string) => void;
   onNewTask: () => void;
-  onNewTicket: () => void;
 }
 
 export function CommandPalette({
@@ -36,7 +34,6 @@ export function CommandPalette({
   onSelectTask,
   onSelectThread,
   onNewTask,
-  onNewTicket,
 }: CommandPaletteProps) {
   const { theme, toggleTheme } = useTheme();
 
@@ -99,16 +96,6 @@ export function CommandPalette({
                 <span className="flex items-center gap-2">
                   <IconPlus size={15} className="text-[var(--accent)]" />
                   <span>New task</span>
-                </span>
-                <span className="text-[11px] text-[var(--text-subtle)]">Create</span>
-              </Command.Item>
-              <Command.Item
-                value="New ticket create ticket"
-                onSelect={() => closeAnd(onNewTicket)}
-              >
-                <span className="flex items-center gap-2">
-                  <IconTicket size={15} className="text-[var(--accent)]" />
-                  <span>New ticket</span>
                 </span>
                 <span className="text-[11px] text-[var(--text-subtle)]">Create</span>
               </Command.Item>

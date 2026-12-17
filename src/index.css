@@ -14,6 +14,10 @@
   --accent-hover: #5b21b6;
   --accent-soft: #ede9fe;
   --accent-text: #5b21b6;
+  --info: #2563eb;
+  --info-soft: #dbeafe;
+  --teal: #0f766e;
+  --teal-soft: #ccfbf1;
   --success: #15803d;
   --success-soft: #dcfce7;
   --warning: #b45309;
@@ -41,6 +45,10 @@
     --accent-hover: #7c3aed;
     --accent-soft: rgba(139, 92, 246, 0.16);
     --accent-text: #c4b5fd;
+    --info: #60a5fa;
+    --info-soft: rgba(59, 130, 246, 0.16);
+    --teal: #2dd4bf;
+    --teal-soft: rgba(20, 184, 166, 0.16);
     --success: #4ade80;
     --success-soft: rgba(34, 197, 94, 0.15);
     --warning: #fbbf24;
@@ -68,6 +76,10 @@
   --accent-hover: #7c3aed;
   --accent-soft: rgba(139, 92, 246, 0.16);
   --accent-text: #c4b5fd;
+  --info: #60a5fa;
+  --info-soft: rgba(59, 130, 246, 0.16);
+  --teal: #2dd4bf;
+  --teal-soft: rgba(20, 184, 166, 0.16);
   --success: #4ade80;
   --success-soft: rgba(34, 197, 94, 0.15);
   --warning: #fbbf24;
@@ -138,4 +150,62 @@ body,
 [cmdk-item][data-selected="true"] {
   background: var(--surface-muted);
   color: var(--text);
+}
+
+/* Composite-only (transform + opacity) state animations */
+@keyframes pfw-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pfw-sparkle {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.92) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1) rotate(12deg);
+  }
+}
+
+@keyframes pfw-pulse {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+.pfw-anim-spin {
+  animation: pfw-spin 1.15s linear infinite;
+  will-change: transform;
+}
+
+.pfw-anim-sparkle {
+  animation: pfw-sparkle 2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.pfw-anim-pulse {
+  animation: pfw-pulse 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pfw-anim-spin,
+  .pfw-anim-sparkle,
+  .pfw-anim-pulse {
+    animation: none !important;
+    will-change: auto;
+  }
 }

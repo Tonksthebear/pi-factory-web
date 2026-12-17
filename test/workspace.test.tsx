@@ -21,9 +21,9 @@ function setViewportDesktop(isDesktop: boolean) {
   });
 }
 
-function renderDemoApp(isDesktop = true) {
+function renderDemoApp(isDesktop = true, demoPreset: "default" | "heavy" = "default") {
   setViewportDesktop(isDesktop);
-  const client = new FactoryClient({ demo: true });
+  const client = new FactoryClient({ demo: true, demoPreset });
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false, refetchOnWindowFocus: false },
@@ -43,17 +43,29 @@ afterEach(() => {
 });
 
 describe("pi-factory workspace UI", () => {
-  it("renders the desktop 3-pane workspace and excludes agent-held cards from Needs you", async () => {
-    renderDemoApp(true);
+  it("renders desktop 3-pane workspace with Home button, active-only sidebar, and single New task button", async () => {
+    renderDemoApp(true, "heavy");
 
     expect(await screen.findByRole("heading", { name: "2 cards need you" })).toBeInTheDocument();
-    expect(screen.getByText("2 running")).toBeInTheDocument();
+    expect(screen.getByText("3 running")).toBeInTheDocument();
+
+    // Single unified + New task button, no New ticket button
+    expect(screen.getByRole("button", { name: "New task" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /New ticket/i })).not.toBeInTheDocument();
 
     const sidebar = screen.getByRole("complementary", { name: "Projects and goals" });
+    expect(within(sidebar).getByRole("button", { name: /Home/ })).toBeInTheDocument();
     expect(within(sidebar).getByText("acme-api")).toBeInTheDocument();
     expect(within(sidebar).getByText("acme-lead")).toBeInTheDocument();
     expect(within(sidebar).getByText("ACME-12")).toBeInTheDocument();
+    expect(within(sidebar).getByText("ACME-14")).toBeInTheDocument();
     expect(within(sidebar).getByText("northstar-web")).toBeInTheDocument();
+
+    // Completed (done/cancelled) tasks and fully-completed goals are excluded from the sidebar
+    expect(within(sidebar).queryByText("ACME-11")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("LDG-5")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("LDG-6")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("LDG-7")).not.toBeInTheDocument();
 
     expect(screen.getByRole("heading", { name: "Needs you" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "From delegates" })).toBeInTheDocument();
@@ -65,7 +77,7 @@ describe("pi-factory workspace UI", () => {
     expect(screen.getByText("No thread selected")).toBeInTheDocument();
   });
 
-  it("opens the card thread in the right pane and answers cards inline until Nothing needs you", async () => {
+  it("hides empty Needs you section once all cards are answered and hides From delegates when empty", async () => {
     renderDemoApp(true);
 
     const cardTitle = await screen.findByText("Choose webhook retry retention window");
@@ -83,79 +95,180 @@ describe("pi-factory workspace UI", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Compact single-page table" }));
     expect(await screen.findByRole("heading", { name: "Nothing needs you" })).toBeInTheDocument();
-    expect(screen.getByText("All caught up")).toBeInTheDocument();
+    // Empty Needs you section is hidden once 0 cards remain
+    expect(screen.queryByRole("heading", { name: "Needs you" })).not.toBeInTheDocument();
+
+    // Filter to ledger-cli which has 0 delegate notes -> From delegates is completely hidden
+    const sidebar = screen.getByRole("complementary", { name: "Projects and goals" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /ledger-cli/ }));
+    expect(screen.queryByRole("heading", { name: "From delegates" })).not.toBeInTheDocument();
+
+    // Clicking Home returns to cross-project Factory overview
+    fireEvent.click(within(sidebar).getByRole("button", { name: /Home/ }));
+    expect(screen.getByRole("heading", { name: "From delegates" })).toBeInTheDocument();
   });
 
-  it("navigates Work filters, Agents tab, and full BB Ticket Detail View with Back button", async () => {
+  it("opens dedicated Task Dashboard with pipeline stepper, top Agents bar, top tabs, and Home navigation", async () => {
     renderDemoApp(true);
 
+    await screen.findByRole("heading", { name: "2 cards need you" });
+
+    const sidebar = screen.getByRole("complementary", { name: "Projects and goals" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /ACME-12/ }));
+
+    const dashboard = await screen.findByRole("article", { name: "Task ACME-12" });
+    expect(
+      within(dashboard).getByText("Add exponential backoff worker for failed webhook deliveries"),
+    ).toBeInTheDocument();
+
+    // Breadcrumb
+    const breadcrumb = within(dashboard).getByRole("navigation", { name: "Breadcrumb" });
+    expect(within(breadcrumb).getByRole("button", { name: "Home" })).toBeInTheDocument();
+    expect(within(breadcrumb).getByRole("button", { name: "acme-api" })).toBeInTheDocument();
+
+    // Pipeline stage stepper
+    const stepper = within(dashboard).getByRole("list", { name: "Pipeline stages" });
+    expect(within(stepper).getByText("Shaping")).toBeInTheDocument();
+    expect(within(stepper).getByText("Build")).toBeInTheDocument();
+    expect(within(stepper).getByText("Checks")).toBeInTheDocument();
+    expect(within(stepper).getByText("Review")).toBeInTheDocument();
+    expect(within(stepper).getByText("Merge")).toBeInTheDocument();
+
+    // Top Agents strip: Orchestrator, Builder, Reviewer with Talk vs Read-only affordance
+    const agentsBar = within(dashboard).getByRole("region", { name: "Task agents" });
+    expect(within(agentsBar).getByText("Orchestrator")).toBeInTheDocument();
+    expect(within(agentsBar).getByText("Builder")).toBeInTheDocument();
+    expect(within(agentsBar).getByText("Reviewer")).toBeInTheDocument();
+    expect(within(agentsBar).getAllByText("Talk").length).toBeGreaterThanOrEqual(2);
+    expect(within(agentsBar).getByText("Read-only")).toBeInTheDocument();
+
+    // Clicking an agent pill immediately opens its Thread Console
+    fireEvent.click(within(agentsBar).getByRole("button", { name: /Orchestrator/ }));
+    expect(
+      await screen.findByRole("complementary", { name: "Thread ACME-12 Orchestrator" }),
+    ).toBeInTheDocument();
+
+    // Overview tab (default): open cards + acceptance criteria
+    const criteriaList = within(dashboard).getByRole("list", { name: "Acceptance criteria" });
+    expect(within(criteriaList).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(dashboard).getByText("Held by agent")).toBeInTheDocument();
+
+    // Checks & Reviews tab
+    fireEvent.click(within(dashboard).getByRole("tab", { name: /Checks & Reviews/ }));
+    expect(within(dashboard).getByText(/Round 2 · verify/)).toBeInTheDocument();
+    expect(within(dashboard).getByText(/Round 1 · verify/)).toBeInTheDocument();
+
+    // Related Tasks tab with visual map + one-click navigation
+    fireEvent.click(within(dashboard).getByRole("tab", { name: /Related Tasks/ }));
+    const relatedGraph = within(dashboard).getByLabelText("Related tasks graph");
+    expect(within(relatedGraph).getByText("ACME-10")).toBeInTheDocument();
+    expect(within(relatedGraph).getAllByText("ACME-11").length).toBeGreaterThanOrEqual(1);
+    expect(within(relatedGraph).getAllByText("ACME-13").length).toBeGreaterThanOrEqual(1);
+
+    // Activity tab
+    fireEvent.click(within(dashboard).getByRole("tab", { name: /Activity/ }));
+    expect(within(dashboard).getByText("Activity timeline")).toBeInTheDocument();
+
+    // Home breadcrumb returns to overview
+    fireEvent.click(within(breadcrumb).getByRole("button", { name: "Home" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("article", { name: "Task ACME-12" })).not.toBeInTheDocument();
+    });
+  });
+
+  it("navigates Work filters and toggles between List and Goal/Dependency Graph views", async () => {
+    renderDemoApp(true);
     await screen.findByRole("heading", { name: "2 cards need you" });
 
     fireEvent.click(screen.getByRole("tab", { name: /Work/ }));
     expect(screen.getByRole("group", { name: "Filter work items" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Queued" }));
-    expect(screen.getByText("Expose dead-letter replay endpoint for operators")).toBeInTheDocument();
-    expect(screen.getByText("Cache last 30 invoices in IndexedDB for offline review")).toBeInTheDocument();
-
+    // Completed tasks are browsable in Work -> Done
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(
       screen.getByText("Export reconciled CSV totals with strict UTF-8 BOM option"),
     ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("tab", { name: /Agents/ }));
-    expect(screen.getByText("NSTAR-2 Builder")).toBeInTheDocument();
-    expect(screen.getByText("gemini-2.5-pro")).toBeInTheDocument();
-
-    const sidebar = screen.getByRole("complementary", { name: "Projects and goals" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: /ACME-12/ }));
-
-    const detail = await screen.findByRole("article", { name: "Ticket ACME-12" });
     expect(
-      within(detail).getByText("Add exponential backoff worker for failed webhook deliveries"),
+      screen.getByText("Persist signed webhook payloads with idempotency keys"),
     ).toBeInTheDocument();
 
-    const criteriaList = within(detail).getByRole("list", { name: "Acceptance criteria" });
-    expect(within(criteriaList).getAllByRole("listitem")).toHaveLength(3);
+    // Switch to All + Graph view
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    const viewGroup = screen.getByRole("group", { name: "Work view mode" });
+    fireEvent.click(within(viewGroup).getByRole("button", { name: "Graph" }));
 
-    expect(within(detail).getByText("Held by agent")).toBeInTheDocument();
-    expect(within(detail).getByText(/Gate runs \(2\)/)).toBeInTheDocument();
-    expect(within(detail).getByText(/Round 2 · verify/)).toBeInTheDocument();
-    expect(within(detail).getByText(/Round 1 · verify/)).toBeInTheDocument();
-    expect(within(detail).getByText(/Attached threads \(2\)/)).toBeInTheDocument();
-    expect(within(detail).getByText("Recent events")).toBeInTheDocument();
+    const graph = screen.getByLabelText("Goal and dependency graph");
+    expect(within(graph).getByText("ACME-10")).toBeInTheDocument();
+    expect(within(graph).getByText("depends on ACME-11")).toBeInTheDocument();
+    expect(within(graph).getByText("unblocks ACME-13")).toBeInTheDocument();
 
-    fireEvent.click(within(detail).getByRole("button", { name: "Back" }));
-    await waitFor(() => {
-      expect(screen.queryByRole("article", { name: "Ticket ACME-12" })).not.toBeInTheDocument();
-    });
+    // Clicking a node in the graph opens its Task Dashboard
+    fireEvent.click(within(graph).getByRole("button", { name: /^ACME-12\b/ }));
+    expect(await screen.findByRole("article", { name: "Task ACME-12" })).toBeInTheDocument();
   });
 
-  it("opens Cmd+K palette, preserves New Ticket draft during live refresh, and toggles theme", async () => {
-    const { queryClient } = renderDemoApp(true);
+  it("supports unified New task free-text shaping, Structured skip-shaping disclosure, Cmd+K, and theme toggle", async () => {
+    const { client, queryClient } = renderDemoApp(true);
+    const runOpSpy = vi.spyOn(client, "runOperation");
 
     await screen.findByRole("heading", { name: "2 cards need you" });
 
+    // Cmd+K palette has New task and no New ticket
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const palette = await screen.findByRole("dialog", { name: "Command palette" });
-    expect(within(palette).getByPlaceholderText(/Jump to a task/)).toBeInTheDocument();
+    expect(within(palette).queryByText("New ticket")).not.toBeInTheDocument();
+    fireEvent.click(within(palette).getByText("New task"));
 
-    fireEvent.click(within(palette).getByText("New ticket"));
-
-    const titleInput = await screen.findByLabelText("Title");
-    const requestInput = screen.getByLabelText("Request");
-    fireEvent.change(titleInput, { target: { value: "Add CSV export header" } });
-    fireEvent.change(requestInput, { target: { value: "Include column names in exported CSV files." } });
+    // Default free-text request submits via create-ticket and preserves draft across refetches
+    const requestInput = await screen.findByLabelText(/What should Factory build or fix/);
+    fireEvent.change(requestInput, {
+      target: { value: "Add CSV export headers to reconciled ledger downloads" },
+    });
 
     await act(async () => {
       await queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap("demo") });
     });
+    expect(requestInput).toHaveValue("Add CSV export headers to reconciled ledger downloads");
 
-    expect(titleInput).toHaveValue("Add CSV export header");
-    expect(requestInput).toHaveValue("Include column names in exported CSV files.");
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(
+      await screen.findByRole("heading", {
+        name: "Add CSV export headers to reconciled ledger downloads",
+      }),
+    ).toBeInTheDocument();
+    expect(runOpSpy).toHaveBeenCalledWith(
+      "create-ticket",
+      expect.objectContaining({
+        request: "Add CSV export headers to reconciled ledger downloads",
+      }),
+      "demo",
+    );
 
-    fireEvent.click(screen.getByRole("button", { name: "Create ticket" }));
-    expect(await screen.findByText("Add CSV export header")).toBeInTheDocument();
+    // Open New task again and toggle Structured (skip shaping) -> submits via create-task with proof & start: false
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    const dialog = await screen.findByRole("dialog");
+    const toggle = within(dialog).getByRole("button", { name: "Structured (skip shaping)" });
+    fireEvent.click(toggle);
+
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Add retry jitter cap" } });
+    fireEvent.change(within(dialog).getByLabelText("Brief"), { target: { value: "Cap jitter to 30 seconds." } });
+    fireEvent.change(within(dialog).getByLabelText(/Acceptance criteria/), {
+      target: { value: "1. Jitter never exceeds 30s\n2. Unit test verifies upper bound" },
+    });
+    fireEvent.click(within(dialog).getByLabelText(/Save as draft/));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save draft" }));
+
+    expect(await screen.findByRole("heading", { name: "Add retry jitter cap" })).toBeInTheDocument();
+    expect(runOpSpy).toHaveBeenCalledWith(
+      "create-task",
+      expect.objectContaining({
+        title: "Add retry jitter cap",
+        brief: "Cap jitter to 30 seconds.",
+        proof: ["Jitter never exceeds 30s", "Unit test verifies upper bound"],
+        start: false,
+      }),
+      "demo",
+    );
 
     const initialTheme = document.documentElement.getAttribute("data-theme");
     const themeButton = screen.getByRole("button", { name: /Switch to (light|dark) theme/ });
@@ -174,7 +287,6 @@ describe("pi-factory workspace UI", () => {
     fireEvent.change(inputA, { target: { value: "Draft for ACME-12" } });
     expect(inputA).toHaveValue("Draft for ACME-12");
 
-    // Start an in-flight send on thread A
     let rejectA: ((err: Error) => void) | null = null;
     const runOpSpy = vi.spyOn(client, "runOperation").mockImplementationOnce(
       () =>
@@ -186,19 +298,16 @@ describe("pi-factory workspace UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 
-    // Switch to thread B and send a message there -> does not clear thread A's pending state
     fireEvent.click(screen.getByText("NSTAR-2 Builder"));
     const inputB = await screen.findByLabelText("Send message to thread");
     expect(inputB).toHaveValue("");
     fireEvent.change(inputB, { target: { value: "Hello B" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
-    // Return to thread A while A's first send is still pending -> Send remains disabled
     fireEvent.click(screen.getByText("ACME-12 Builder"));
     expect(screen.getByLabelText("Send message to thread")).toHaveValue("Draft for ACME-12");
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
 
-    // Reject A's send -> draft stays intact and Send re-enables
     await act(async () => {
       rejectA?.(new Error("Daemon busy"));
     });
@@ -214,7 +323,7 @@ describe("pi-factory workspace UI", () => {
     );
   });
 
-  it("renders mobile bottom-tab navigation and clears selected ticket when switching tabs", async () => {
+  it("renders mobile bottom-tab navigation and clears selected task when switching tabs", async () => {
     renderDemoApp(false);
 
     expect(await screen.findByRole("heading", { name: "2 cards need you" })).toBeInTheDocument();
@@ -226,10 +335,10 @@ describe("pi-factory workspace UI", () => {
     expect(within(nav).getByRole("button", { name: /Projects/ })).toBeInTheDocument();
 
     fireEvent.click(screen.getAllByRole("button", { name: "ACME-12" })[0]!);
-    expect(await screen.findByRole("article", { name: "Ticket ACME-12" })).toBeInTheDocument();
+    expect(await screen.findByRole("article", { name: "Task ACME-12" })).toBeInTheDocument();
 
     fireEvent.click(within(nav).getByRole("button", { name: /Work/ }));
-    expect(screen.queryByRole("article", { name: "Ticket ACME-12" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "Task ACME-12" })).not.toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Filter work items" })).toBeInTheDocument();
 
     fireEvent.click(within(nav).getByRole("button", { name: /Projects/ }));
@@ -301,7 +410,6 @@ describe("pi-factory workspace UI", () => {
     render(<App client={client} />);
     await screen.findByRole("heading", { name: "Nothing needs you" });
 
-    // Agent-held card arrives -> refresh happens, NO "New card needs you" toast
     openCards.push({
       id: "card-agent-1",
       task_key: "ACME-12",
@@ -330,7 +438,6 @@ describe("pi-factory workspace UI", () => {
     });
     expect(infoSpy).not.toHaveBeenCalled();
 
-    // Person-held card arrives -> refresh triggers "New card needs you"
     openCards.push({
       id: "card-person-1",
       task_key: "ACME-12",

@@ -6,7 +6,7 @@ import {
   adaptWsFrame,
   formatOperationPayload,
 } from "./adapters";
-import { DemoFactoryStore } from "./demo";
+import { DemoFactoryStore, type DemoPreset } from "./demo";
 import type {
   BootstrapResponse,
   ConnectionState,
@@ -22,6 +22,7 @@ import type {
 export interface FactoryClientOptions {
   baseUrl?: string;
   demo?: boolean;
+  demoPreset?: DemoPreset;
   allowDemoFallback?: boolean;
   fetchImpl?: typeof fetch;
   webSocketImpl?: typeof WebSocket;
@@ -51,11 +52,22 @@ export class FactoryApiError extends Error {
   }
 }
 
+export function getDemoPresetFromQuery(): DemoPreset {
+  if (typeof window === "undefined") return "default";
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("demo") === "heavy" ? "heavy" : "default";
+  } catch {
+    return "default";
+  }
+}
+
 export function isDemoQueryEnabled(): boolean {
   if (typeof window === "undefined") return false;
   try {
     const params = new URLSearchParams(window.location.search);
-    return params.get("demo") === "1" || params.get("demo") === "true";
+    const val = params.get("demo");
+    return val === "1" || val === "true" || val === "heavy";
   } catch {
     return false;
   }
@@ -82,7 +94,7 @@ export class FactoryClient {
       options.webSocketImpl ?? (typeof WebSocket !== "undefined" ? WebSocket : undefined);
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 500;
     this.reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? 15_000;
-    this.demoStore = new DemoFactoryStore();
+    this.demoStore = new DemoFactoryStore(options.demoPreset ?? getDemoPresetFromQuery());
   }
 
   isExplicitDemoMode(): boolean {

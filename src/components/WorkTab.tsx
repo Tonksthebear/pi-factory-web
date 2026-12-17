@@ -1,13 +1,10 @@
-import { IconGitBranch, IconPlayerPause } from "@tabler/icons-react";
+import { IconGitBranch, IconHierarchy2, IconList } from "@tabler/icons-react";
+import { useState } from "react";
 import type { ProjectSummary, TaskSummary } from "../api";
 import { cn } from "../lib/utils";
-import {
-  matchesWorkFilter,
-  phaseBadgeVariant,
-  taskChipColorClass,
-  taskChipGlyph,
-  type WorkFilter,
-} from "./statusHelpers";
+import { DependencyGraph } from "./DependencyGraph";
+import { matchesWorkFilter, type WorkFilter } from "./statusHelpers";
+import { TaskStatusIndicator } from "./StatusIndicator";
 import { Badge } from "./ui/Badge";
 
 export interface WorkTabProps {
@@ -17,6 +14,8 @@ export interface WorkTabProps {
   onFilterChange: (filter: WorkFilter) => void;
   onSelectTask: (taskKey: string) => void;
 }
+
+type WorkViewMode = "list" | "graph";
 
 const FILTERS: Array<{ value: WorkFilter; label: string }> = [
   { value: "active", label: "Active" },
@@ -32,6 +31,7 @@ export function WorkTab({
   onFilterChange,
   onSelectTask,
 }: WorkTabProps) {
+  const [viewMode, setViewMode] = useState<WorkViewMode>("list");
   const projectMap = new Map(projects.map((p) => [p.id, p.name]));
 
   const goals = tasks.filter((t) => t.kind === "goal");
@@ -64,34 +64,80 @@ export function WorkTab({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="group"
-          aria-label="Filter work items"
-          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] p-1"
-        >
-          {FILTERS.map((item) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Filter work items"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] p-1"
+          >
+            {FILTERS.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                aria-pressed={filter === item.value}
+                onClick={() => onFilterChange(item.value)}
+                className={cn(
+                  "rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                  filter === item.value
+                    ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
+                    : "text-[var(--text-muted)] hover:text-[var(--text)]",
+                )}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <div
+            role="group"
+            aria-label="Work view mode"
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] p-1"
+          >
             <button
-              key={item.value}
               type="button"
-              aria-pressed={filter === item.value}
-              onClick={() => onFilterChange(item.value)}
+              aria-pressed={viewMode === "list"}
+              onClick={() => setViewMode("list")}
               className={cn(
-                "rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
-                filter === item.value
+                "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                viewMode === "list"
                   ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                   : "text-[var(--text-muted)] hover:text-[var(--text)]",
               )}
             >
-              {item.label}
+              <IconList size={13} aria-hidden="true" />
+              <span>List</span>
             </button>
-          ))}
+            <button
+              type="button"
+              aria-pressed={viewMode === "graph"}
+              onClick={() => setViewMode("graph")}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
+                viewMode === "graph"
+                  ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text)]",
+              )}
+            >
+              <IconHierarchy2 size={13} aria-hidden="true" />
+              <span>Graph</span>
+            </button>
+          </div>
         </div>
+
         <span className="text-xs text-[var(--text-subtle)]">
           {visibleGoals.length} goals · {visibleStandalone.length} standalone
         </span>
       </div>
 
-      {visibleGoals.length === 0 && visibleStandalone.length === 0 ? (
+      {viewMode === "graph" ? (
+        <DependencyGraph
+          goals={visibleGoals}
+          standaloneTasks={visibleStandalone}
+          allTasks={tasks}
+          projectMap={projectMap}
+          onSelectTask={onSelectTask}
+        />
+      ) : visibleGoals.length === 0 && visibleStandalone.length === 0 ? (
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center text-xs text-[var(--text-muted)]">
           No tasks match the {filter} filter.
         </div>
@@ -121,9 +167,7 @@ export function WorkTab({
                     {projectMap.get(goal.projectId) ?? goal.projectId}
                   </span>
                   {goal.pipeline && <Badge variant="muted">{goal.pipeline}</Badge>}
-                  <Badge variant={phaseBadgeVariant(goal.phase, goal.paused)}>
-                    {goal.paused ? "paused" : goal.phase}
-                  </Badge>
+                  <TaskStatusIndicator task={goal} />
                 </div>
               </button>
 
@@ -171,9 +215,6 @@ function TaskRow({
   indented?: boolean;
   onSelect: (taskKey: string) => void;
 }) {
-  const glyph = taskChipGlyph(task.phase, task.paused);
-  const glyphColor = taskChipColorClass(task.phase, task.paused);
-
   return (
     <button
       type="button"
@@ -184,9 +225,7 @@ function TaskRow({
       )}
     >
       <div className="min-w-0 flex items-center gap-2">
-        <span className={cn("text-xs leading-none", glyphColor)} aria-hidden="true">
-          {glyph}
-        </span>
+        <TaskStatusIndicator task={task} compact size={14} tooltipSuffix={`${task.key}: ${task.title}`} />
         <span className="font-mono-code text-xs font-medium text-[var(--text)] shrink-0">
           {task.key}
         </span>
@@ -199,22 +238,7 @@ function TaskRow({
           </span>
         )}
         {task.pipeline && <Badge variant="muted">{task.pipeline}</Badge>}
-        {task.paused && (
-          <Badge variant="warning">
-            <IconPlayerPause size={10} />
-            paused
-          </Badge>
-        )}
-        {task.openCardCount > 0 && (
-          <Badge variant="warning">
-            {task.openCardCount} {task.openCardCount === 1 ? "card" : "cards"}
-          </Badge>
-        )}
-        {!task.paused && (
-          <Badge variant={phaseBadgeVariant(task.phase, task.paused)}>
-            {task.stage ?? task.phase}
-          </Badge>
-        )}
+        <TaskStatusIndicator task={task} />
       </div>
     </button>
   );

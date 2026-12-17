@@ -267,12 +267,22 @@ export function adaptTask(raw: unknown): TaskSummary {
       ? rawPriority
       : undefined;
 
+  const rawDependsOn = parseJsonArray(rec.depends_on_json ?? rec.dependsOn ?? rec.depends_on);
+  const dependsOn = rawDependsOn
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      if (item && typeof item === "object") return asString(asRecord(item).key).trim();
+      return "";
+    })
+    .filter(Boolean);
+
   return {
     key: asString(rec.key),
     projectId: asString(rec.project_id ?? rec.projectId),
     title: asString(rec.title),
     kind: normalizeKind(rec),
     phase: normalizePhase(rec.phase),
+    rawPhase: asOptionalString(rec.phase),
     stage,
     pipeline,
     paused: asBoolean(rec.paused, false),
@@ -280,6 +290,7 @@ export function adaptTask(raw: unknown): TaskSummary {
     childKeys: Array.isArray(rec.child_keys ?? rec.childKeys)
       ? asArray(rec.child_keys ?? rec.childKeys).map((k) => asString(k)).filter(Boolean)
       : undefined,
+    dependsOn: dependsOn.length > 0 ? dependsOn : undefined,
     openCardCount: asNumber(rec.open_card_count ?? rec.openCardCount, 0),
     activeThreadId: asOptionalString(
       rec.worker_thread_id ?? rec.threadId ?? rec.activeThreadId,

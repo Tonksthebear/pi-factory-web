@@ -48,11 +48,13 @@ export interface TaskSummary {
   title: string;
   kind: TaskKind;
   phase: TaskPhase;
+  rawPhase?: string;
   stage?: string;
   pipeline?: string;
   paused: boolean;
   parentKey?: string;
   childKeys?: string[];
+  dependsOn?: string[];
   openCardCount: number;
   activeThreadId?: string;
   orchestratorThreadId?: string;
@@ -299,7 +301,7 @@ export interface CreateTaskPayload {
 
 export interface CreateTicketPayload {
   projectId: string;
-  title: string;
+  title?: string;
   request: string;
   [key: string]: unknown;
 }
