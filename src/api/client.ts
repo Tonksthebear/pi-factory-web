@@ -1,3 +1,11 @@
+import {
+  adaptBootstrap,
+  adaptOperationResponse,
+  adaptTaskDetail,
+  adaptThreadTranscript,
+  adaptWsFrame,
+  formatOperationPayload,
+} from "./adapters";
 import { DemoFactoryStore } from "./demo";
 import type {
   BootstrapResponse,
@@ -28,6 +36,7 @@ export interface WsConnectionHandlers {
 export interface WsConnectionHandle {
   close: () => void;
   getState: () => ConnectionState;
+  subscribeThread: (threadId: string | null) => void;
 }
 
 export class FactoryApiError extends Error {
@@ -57,13 +66,14 @@ export class FactoryClient {
   private readonly webSocketImpl: typeof WebSocket | undefined;
   private readonly reconnectBaseDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
-  private demoMode: boolean;
+  private readonly explicitDemoMode: boolean;
+  private offlineFallback = false;
   private readonly demoStore: DemoFactoryStore;
-  private readonly demoListeners = new Set<(demo: boolean) => void>();
+  private readonly fallbackListeners = new Set<(fallback: boolean) => void>();
 
   constructor(options: FactoryClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "").replace(/\/$/, "");
-    this.demoMode = options.demo ?? isDemoQueryEnabled();
+    this.explicitDemoMode = options.demo ?? isDemoQueryEnabled();
     this.allowDemoFallback = options.allowDemoFallback ?? true;
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
     this.webSocketImpl =
@@ -73,27 +83,31 @@ export class FactoryClient {
     this.demoStore = new DemoFactoryStore();
   }
 
-  isDemoMode(): boolean {
-    return this.demoMode;
+  isExplicitDemoMode(): boolean {
+    return this.explicitDemoMode;
   }
 
-  setDemoMode(enabled: boolean): void {
-    if (this.demoMode === enabled) return;
-    this.demoMode = enabled;
-    for (const listener of this.demoListeners) {
+  isOfflineFallback(): boolean {
+    return this.offlineFallback;
+  }
+
+  isDemoMode(): boolean {
+    return this.explicitDemoMode || this.offlineFallback;
+  }
+
+  private setOfflineFallback(enabled: boolean): void {
+    if (this.offlineFallback === enabled) return;
+    this.offlineFallback = enabled;
+    for (const listener of this.fallbackListeners) {
       listener(enabled);
     }
   }
 
-  onDemoModeChange(listener: (demo: boolean) => void): () => void {
-    this.demoListeners.add(listener);
+  onOfflineFallbackChange(listener: (fallback: boolean) => void): () => void {
+    this.fallbackListeners.add(listener);
     return () => {
-      this.demoListeners.delete(listener);
+      this.fallbackListeners.delete(listener);
     };
-  }
-
-  getDemoStore(): DemoFactoryStore {
-    return this.demoStore;
   }
 
   private apiUrl(path: string): string {
@@ -125,8 +139,12 @@ export class FactoryClient {
     if (!response.ok) {
       let detail = response.statusText;
       try {
-        const errBody = (await response.json()) as { error?: string; message?: string };
-        detail = errBody.error ?? errBody.message ?? detail;
+        const errBody = (await response.json()) as {
+          error?: string;
+          message?: string;
+          text?: string;
+        };
+        detail = errBody.error ?? errBody.message ?? errBody.text ?? detail;
       } catch {
         // Ignore body parse failure on error responses
       }
@@ -136,15 +154,26 @@ export class FactoryClient {
     return (await response.json()) as T;
   }
 
+  private canFallbackOnError(error: unknown): boolean {
+    if (!this.allowDemoFallback || this.explicitDemoMode) return false;
+    if (error instanceof FactoryApiError) {
+      if (error.status === 401 || error.status === 403) return false;
+      return error.status >= 502;
+    }
+    return true;
+  }
+
   async getBootstrap(): Promise<BootstrapResponse> {
-    if (this.demoMode) {
+    if (this.explicitDemoMode) {
       return this.demoStore.getBootstrap();
     }
     try {
-      return await this.requestJson<BootstrapResponse>("/api/bootstrap");
+      const raw = await this.requestJson<unknown>("/api/bootstrap");
+      this.setOfflineFallback(false);
+      return adaptBootstrap(raw);
     } catch (error) {
-      if (this.allowDemoFallback) {
-        this.setDemoMode(true);
+      if (this.canFallbackOnError(error)) {
+        this.setOfflineFallback(true);
         return this.demoStore.getBootstrap();
       }
       throw error;
@@ -152,38 +181,55 @@ export class FactoryClient {
   }
 
   async getTaskDetail(key: string): Promise<TaskDetail> {
-    if (this.demoMode) {
+    if (this.isDemoMode()) {
       return this.demoStore.getTaskDetail(key);
     }
-    return this.requestJson<TaskDetail>(`/api/tasks/${encodeURIComponent(key)}`);
+    const raw = await this.requestJson<unknown>(`/api/tasks/${encodeURIComponent(key)}`);
+    return adaptTaskDetail(raw);
   }
 
   async getThreadTranscript(id: string): Promise<ThreadTranscript> {
-    if (this.demoMode) {
+    if (this.isDemoMode()) {
       return this.demoStore.getThreadTranscript(id);
     }
-    return this.requestJson<ThreadTranscript>(`/api/threads/${encodeURIComponent(id)}/transcript`);
+    const raw = await this.requestJson<unknown>(
+      `/api/threads/${encodeURIComponent(id)}/transcript`,
+    );
+    return adaptThreadTranscript(raw, id);
   }
 
   async runOperation(
     name: FactoryOperationName,
     payload: OperationPayload,
   ): Promise<OperationResponse> {
-    if (this.demoMode) {
-      return this.demoStore.runOperation(name, payload);
+    if (this.isDemoMode()) {
+      const demoRes = this.demoStore.runOperation(name, payload);
+      if (!demoRes.ok) {
+        throw new FactoryApiError(demoRes.message ?? `Operation ${name} failed`, 400);
+      }
+      return demoRes;
     }
-    return this.requestJson<OperationResponse>(`/api/op/${encodeURIComponent(name)}`, {
+
+    const wireBody = formatOperationPayload(name, payload);
+    const raw = await this.requestJson<unknown>(`/api/op/${encodeURIComponent(name)}`, {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(wireBody),
     });
+    const normalized = adaptOperationResponse(name, raw);
+    if (!normalized.ok) {
+      throw new FactoryApiError(normalized.message ?? `Operation ${name} failed`, 400);
+    }
+    return normalized;
   }
 
   connectWebSocket(handlers: WsConnectionHandlers): WsConnectionHandle {
     let closed = false;
-    let state: ConnectionState = this.demoMode ? "demo" : "connecting";
+    let state: ConnectionState = this.explicitDemoMode ? "demo" : "connecting";
     let socket: WebSocket | null = null;
+    let socketOpen = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
+    let subscribedThreadId: string | null = null;
 
     const updateState = (next: ConnectionState) => {
       if (state === next) return;
@@ -191,13 +237,25 @@ export class FactoryClient {
       handlers.onStateChange?.(next);
     };
 
-    if (this.demoMode) {
+    const sendFrame = (frame: Record<string, unknown>) => {
+      if (!socket || !socketOpen || closed) return;
+      try {
+        socket.send(JSON.stringify(frame));
+      } catch {
+        // Ignore send errors on closing sockets
+      }
+    };
+
+    if (this.explicitDemoMode) {
       handlers.onStateChange?.("demo");
       return {
         close: () => {
           closed = true;
         },
         getState: () => state,
+        subscribeThread: (threadId: string | null) => {
+          subscribedThreadId = threadId;
+        },
       };
     }
 
@@ -209,6 +267,9 @@ export class FactoryClient {
           closed = true;
         },
         getState: () => state,
+        subscribeThread: (threadId: string | null) => {
+          subscribedThreadId = threadId;
+        },
       };
     }
 
@@ -220,7 +281,7 @@ export class FactoryClient {
     };
 
     const scheduleReconnect = () => {
-      if (closed || this.demoMode) return;
+      if (closed) return;
       clearTimer();
       const delay = Math.min(
         this.reconnectBaseDelayMs * 2 ** attempt,
@@ -230,14 +291,14 @@ export class FactoryClient {
       updateState("reconnecting");
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        if (!closed && !this.demoMode) {
+        if (!closed) {
           connect();
         }
       }, delay);
     };
 
     const connect = () => {
-      if (closed || this.demoMode) return;
+      if (closed) return;
       updateState(attempt === 0 ? "connecting" : "reconnecting");
       try {
         socket = new WebSocketCtor(this.wsUrl());
@@ -251,16 +312,22 @@ export class FactoryClient {
           socket?.close();
           return;
         }
+        socketOpen = true;
         attempt = 0;
+        this.setOfflineFallback(false);
         updateState("connected");
+        if (subscribedThreadId) {
+          sendFrame({ type: "subscribe_thread", threadId: subscribedThreadId });
+        }
       };
 
       socket.onmessage = (event: MessageEvent) => {
         if (closed || typeof event.data !== "string") return;
         try {
-          const parsed = JSON.parse(event.data) as WsFrame;
-          if (parsed && (parsed.type === "event" || parsed.type === "thread_update")) {
-            handlers.onFrame(parsed);
+          const parsed = JSON.parse(event.data) as unknown;
+          const frame = adaptWsFrame(parsed);
+          if (frame) {
+            handlers.onFrame(frame);
           }
         } catch {
           // Ignore malformed frames
@@ -273,12 +340,9 @@ export class FactoryClient {
 
       socket.onclose = () => {
         socket = null;
+        socketOpen = false;
         if (closed) {
           updateState("disconnected");
-          return;
-        }
-        if (this.demoMode) {
-          updateState("demo");
           return;
         }
         scheduleReconnect();
@@ -299,9 +363,21 @@ export class FactoryClient {
           socket.close();
           socket = null;
         }
+        socketOpen = false;
         updateState("disconnected");
       },
       getState: () => state,
+      subscribeThread: (threadId: string | null) => {
+        if (subscribedThreadId === threadId) return;
+        const prev = subscribedThreadId;
+        subscribedThreadId = threadId;
+        if (prev) {
+          sendFrame({ type: "unsubscribe_thread", threadId: prev });
+        }
+        if (threadId) {
+          sendFrame({ type: "subscribe_thread", threadId });
+        }
+      },
     };
   }
 }

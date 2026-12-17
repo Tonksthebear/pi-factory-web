@@ -20,6 +20,8 @@ export type CheckOutcome = "passed" | "failed" | "running" | "pending" | "skippe
 
 export type ReviewOutcome = "approved" | "changes_requested" | "pending" | "running";
 
+export type CardHolder = "person" | "human" | "agent" | "delegate" | (string & {});
+
 export interface DelegateInfo {
   name: string;
   status: DelegateStatus;
@@ -72,10 +74,16 @@ export interface CardItem {
   summary: string;
   question: string;
   kind: "decision" | "approval" | "question" | "review";
+  holder: CardHolder;
   options: CardOption[];
   threadId?: string;
   author?: string;
   createdAt: string;
+}
+
+export function isPersonHeldCard(card: Pick<CardItem, "holder">): boolean {
+  const normalized = card.holder.trim().toLowerCase();
+  return normalized === "person" || normalized === "human" || normalized === "user";
 }
 
 export interface DelegateNote {
@@ -205,6 +213,7 @@ export interface ThreadTranscript {
   model: string;
   status: ThreadStatus;
   taskKey?: string;
+  live: boolean;
   entries: TranscriptEntry[];
 }
 
@@ -278,6 +287,8 @@ export type OperationPayload =
 export interface OperationResponse {
   ok: boolean;
   op: string;
+  result?: Record<string, unknown>;
+  text?: string;
   taskKey?: string;
   cardId?: string;
   threadId?: string;
@@ -289,16 +300,20 @@ export interface WsEventFrame {
   event: {
     id: string;
     kind:
+      | "card"
       | "card_opened"
       | "card_answered"
       | "task_created"
       | "task_updated"
+      | "merged"
       | "task_merged"
+      | "tell-person"
       | "delegate_note"
       | "gate_updated"
       | (string & {});
     title?: string;
     summary: string;
+    body?: string;
     taskKey?: string;
     projectId?: string;
     threadId?: string;

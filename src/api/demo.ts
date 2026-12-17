@@ -1,22 +1,23 @@
-import type {
-  BootstrapResponse,
-  CardItem,
-  CreateTaskPayload,
-  CreateTicketPayload,
-  DecidePayload,
-  DelegateNote,
-  FactoryEvent,
-  FactoryOperationName,
-  OperationPayload,
-  OperationResponse,
-  PipelineSummary,
-  ProjectSummary,
-  TaskDetail,
-  TaskKeyPayload,
-  TaskSummary,
-  ThreadMessagePayload,
-  ThreadSummary,
-  ThreadTranscript,
+import {
+  isPersonHeldCard,
+  type BootstrapResponse,
+  type CardItem,
+  type CreateTaskPayload,
+  type CreateTicketPayload,
+  type DecidePayload,
+  type DelegateNote,
+  type FactoryEvent,
+  type FactoryOperationName,
+  type OperationPayload,
+  type OperationResponse,
+  type PipelineSummary,
+  type ProjectSummary,
+  type TaskDetail,
+  type TaskKeyPayload,
+  type TaskSummary,
+  type ThreadMessagePayload,
+  type ThreadSummary,
+  type ThreadTranscript,
 } from "./types";
 
 interface DemoState {
@@ -219,6 +220,7 @@ function createInitialDemoState(): DemoState {
       summary: "The backoff worker needs a maximum retry window before moving failed deliveries to the dead-letter queue.",
       question: "How long should failed webhooks retry before moving to the dead-letter queue?",
       kind: "decision",
+      holder: "person",
       options: [
         {
           id: "24h",
@@ -249,6 +251,7 @@ function createInitialDemoState(): DemoState {
       summary: "Invoice line items can wrap across pages or use a compact table layout to fit single-page receipts.",
       question: "Which print layout should the invoice detail sheet use by default?",
       kind: "approval",
+      holder: "person",
       options: [
         {
           id: "compact",
@@ -265,6 +268,25 @@ function createInitialDemoState(): DemoState {
       threadId: "thr-nstar-2-build",
       author: "Builder",
       createdAt: "2026-12-17T18:19:00.000Z",
+    },
+    {
+      id: "card-agent-held",
+      taskKey: "ACME-12",
+      projectId: "proj-acme",
+      title: "Internal delegate check on migration index",
+      summary: "Held by the project delegate for automated verification.",
+      question: "Confirm index name matches existing naming convention.",
+      kind: "review",
+      holder: "agent",
+      options: [
+        {
+          id: "confirm",
+          label: "Confirm index",
+        },
+      ],
+      threadId: "thr-acme-12-review",
+      author: "Reviewer",
+      createdAt: "2026-12-17T18:15:00.000Z",
     },
   ];
 
@@ -610,6 +632,7 @@ function createInitialDemoState(): DemoState {
       model: "claude-sonnet-4",
       status: "waiting",
       taskKey: "ACME-12",
+      live: true,
       entries: [
         {
           id: "m-1",
@@ -652,6 +675,7 @@ function createInitialDemoState(): DemoState {
       model: "gemini-2.5-pro",
       status: "running",
       taskKey: "NSTAR-2",
+      live: true,
       entries: [
         {
           id: "n-1",
@@ -677,6 +701,7 @@ function createInitialDemoState(): DemoState {
       model: "gpt-5",
       status: "idle",
       taskKey: "ACME-12",
+      live: false,
       entries: [
         {
           id: "r-1",
@@ -694,6 +719,7 @@ function createInitialDemoState(): DemoState {
       role: "delegate",
       model: "claude-sonnet-4",
       status: "idle",
+      live: false,
       entries: [
         {
           id: "l-1",
@@ -744,7 +770,7 @@ export class DemoFactoryStore {
           (t.phase === "running" || t.phase === "active" || t.phase === "review"),
       ).length;
       const openCardCount = this.state.openCards.filter(
-        (c) => c.projectId === project.id,
+        (c) => c.projectId === project.id && isPersonHeldCard(c),
       ).length;
       return {
         ...project,
@@ -757,7 +783,9 @@ export class DemoFactoryStore {
       projects,
       tasks: this.state.tasks.map((t) => ({
         ...t,
-        openCardCount: this.state.openCards.filter((c) => c.taskKey === t.key).length,
+        openCardCount: this.state.openCards.filter(
+          (c) => c.taskKey === t.key && isPersonHeldCard(c),
+        ).length,
       })),
       openCards: [...this.state.openCards],
       delegateNotes: [...this.state.delegateNotes],
@@ -812,6 +840,7 @@ export class DemoFactoryStore {
       model: thread.model,
       status: thread.status,
       taskKey: thread.taskKey,
+      live: thread.status === "running" || thread.status === "waiting",
       entries: [],
     };
   }
@@ -945,6 +974,8 @@ export class DemoFactoryStore {
       return {
         ok: true,
         op: name,
+        result: { key },
+        text: `Created ${key}`,
         taskKey: key,
         message: `Created ${key}`,
       };
@@ -952,6 +983,10 @@ export class DemoFactoryStore {
 
     if (name === "pause" || name === "resume" || name === "cancel") {
       const { taskKey } = payload as TaskKeyPayload;
+      const exists = this.state.tasks.some((t) => t.key === taskKey);
+      if (!exists) {
+        return { ok: false, op: name, taskKey, message: `Task not found: ${taskKey}` };
+      }
       this.state.tasks = this.state.tasks.map((t) => {
         if (t.key !== taskKey) return t;
         if (name === "pause") {
@@ -962,33 +997,52 @@ export class DemoFactoryStore {
         }
         return { ...t, paused: false, phase: "cancelled", updatedAt: now };
       });
-      return { ok: true, op: name, taskKey, message: `${name} applied to ${taskKey}` };
+      return {
+        ok: true,
+        op: name,
+        result: { key: taskKey },
+        text: `${name} applied to ${taskKey}`,
+        taskKey,
+        message: `${name} applied to ${taskKey}`,
+      };
     }
 
-    if (name === "message" || name === "steer" || name === "tell") {
+    if (name === "tell" || name === "steer") {
       const { threadId, message } = payload as ThreadMessagePayload;
-      if (threadId && this.state.transcripts[threadId]) {
-        const transcript = this.state.transcripts[threadId]!;
-        transcript.entries = [
-          ...transcript.entries,
-          {
-            id: `m-user-${Date.now()}`,
-            timestamp: now,
-            kind: "user",
-            author: "You",
-            content: message,
-          },
-        ];
-        this.state.threads = this.state.threads.map((th) =>
-          th.id === threadId
-            ? { ...th, updatedAt: now, lastMessagePreview: message }
-            : th,
-        );
+      if (!threadId || !this.state.transcripts[threadId]) {
+        return { ok: false, op: name, threadId, message: "Thread not found" };
       }
-      return { ok: true, op: name, threadId, message: "Message delivered" };
+      const transcript = this.state.transcripts[threadId]!;
+      transcript.entries = [
+        ...transcript.entries,
+        {
+          id: `m-user-${Date.now()}`,
+          timestamp: now,
+          kind: "user",
+          author: "You",
+          content: message,
+        },
+      ];
+      this.state.threads = this.state.threads.map((th) =>
+        th.id === threadId
+          ? { ...th, updatedAt: now, lastMessagePreview: message }
+          : th,
+      );
+      return {
+        ok: true,
+        op: name,
+        result: { threadId },
+        text: "Message delivered",
+        threadId,
+        message: "Message delivered",
+      };
     }
 
-    return { ok: true, op: name, message: `Operation ${name} completed` };
+    return {
+      ok: false,
+      op: name,
+      message: `Operation "${name}" is not supported in demo mode`,
+    };
   }
 }
 

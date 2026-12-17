@@ -1,5 +1,5 @@
 import { IconFolder, IconGitBranch, IconRobot, IconStack2 } from "@tabler/icons-react";
-import type { ProjectSummary, TaskSummary } from "../api";
+import { isPersonHeldCard, type CardItem, type ProjectSummary, type TaskSummary } from "../api";
 import { formatElapsed } from "../lib/format";
 import { cn } from "../lib/utils";
 import { taskChipColorClass, taskChipGlyph } from "./statusHelpers";
@@ -8,6 +8,7 @@ import { Badge } from "./ui/Badge";
 export interface SidebarProps {
   projects: ProjectSummary[];
   tasks: TaskSummary[];
+  openCards: CardItem[];
   selectedProjectId: string | null;
   selectedTaskKey: string | null;
   onSelectProject: (projectId: string | null) => void;
@@ -17,12 +18,14 @@ export interface SidebarProps {
 export function Sidebar({
   projects,
   tasks,
+  openCards,
   selectedProjectId,
   selectedTaskKey,
   onSelectProject,
   onSelectTask,
 }: SidebarProps) {
-  const totalOpenCards = projects.reduce((sum, p) => sum + p.openCardCount, 0);
+  const personCards = openCards.filter(isPersonHeldCard);
+  const totalOpenCards = personCards.length;
 
   return (
     <aside
@@ -62,6 +65,9 @@ export function Sidebar({
           {projects.map((project) => {
             const isSelected = selectedProjectId === project.id;
             const projectTasks = tasks.filter((t) => t.projectId === project.id);
+            const projectOpenCardCount = personCards.filter(
+              (c) => c.projectId === project.id,
+            ).length;
             const goals = projectTasks.filter((t) => t.kind === "goal");
             const standaloneTasks = projectTasks.filter(
               (t) => t.kind !== "goal" && !t.parentKey,
@@ -101,8 +107,8 @@ export function Sidebar({
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {project.openCardCount > 0 && (
-                      <Badge variant="warning">{project.openCardCount}</Badge>
+                    {projectOpenCardCount > 0 && (
+                      <Badge variant="warning">{projectOpenCardCount}</Badge>
                     )}
                     {project.activeTaskCount > 0 && (
                       <Badge variant="accent">{project.activeTaskCount}</Badge>

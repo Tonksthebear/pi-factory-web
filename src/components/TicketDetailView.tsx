@@ -10,7 +10,13 @@ import {
   IconTerminal2,
   IconX,
 } from "@tabler/icons-react";
-import { useTaskDetail, type CardItem, type CriterionStatus, type CheckOutcome } from "../api";
+import {
+  isPersonHeldCard,
+  useTaskDetail,
+  type CardItem,
+  type CriterionStatus,
+  type CheckOutcome,
+} from "../api";
 import { formatDurationMs, formatShortTime, formatTokens } from "../lib/format";
 import { cn } from "../lib/utils";
 import {
@@ -173,47 +179,68 @@ export function TicketDetailView({
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
             Open cards ({detail.openCards.length})
           </h3>
-          {detail.openCards.map((card) => (
-            <div
-              key={card.id}
-              className="rounded-xl border border-[var(--warning)]/40 bg-[var(--surface)] p-4"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h4 className="text-sm font-semibold text-[var(--text)]">{card.title}</h4>
-                {card.threadId && (
-                  <Button variant="ghost" size="xs" onClick={() => onOpenThread(card.threadId!)}>
-                    <IconTerminal2 size={12} />
-                    Thread
-                  </Button>
+          {detail.openCards.map((card) => {
+            const personHeld = isPersonHeldCard(card);
+            return (
+              <div
+                key={card.id}
+                className={cn(
+                  "rounded-xl border bg-[var(--surface)] p-4",
+                  personHeld ? "border-[var(--warning)]/40" : "border-[var(--border)]",
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h4 className="text-sm font-semibold text-[var(--text)] truncate">
+                      {card.title}
+                    </h4>
+                    <Badge variant={personHeld ? "warning" : "muted"}>
+                      {personHeld ? "Needs you" : `Held by ${card.holder}`}
+                    </Badge>
+                  </div>
+                  {card.threadId && (
+                    <Button variant="ghost" size="xs" onClick={() => onOpenThread(card.threadId!)}>
+                      <IconTerminal2 size={12} />
+                      Thread
+                    </Button>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">{card.question}</p>
+                {personHeld && card.options.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {card.options.map((option) => (
+                      <Button
+                        key={option.id}
+                        variant={option.suggested ? "primary" : "outline"}
+                        size="sm"
+                        disabled={busyCardId === card.id}
+                        onClick={() => onDecideCard(card, option.id)}
+                      >
+                        {option.label}
+                      </Button>
+                    ))}
+                  </div>
                 )}
               </div>
-              <p className="mt-1 text-xs text-[var(--text-muted)]">{card.question}</p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {card.options.map((option) => (
-                  <Button
-                    key={option.id}
-                    variant={option.suggested ? "primary" : "outline"}
-                    size="sm"
-                    disabled={busyCardId === card.id}
-                    onClick={() => onDecideCard(card, option.id)}
-                  >
-                    {option.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </section>
       )}
 
-      <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
+      <section
+        aria-labelledby="acceptance-criteria-heading"
+        className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
+      >
+        <h3
+          id="acceptance-criteria-heading"
+          className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]"
+        >
           Acceptance criteria ({detail.acceptanceCriteria.length})
         </h3>
         {detail.acceptanceCriteria.length === 0 ? (
           <p className="mt-2 text-xs text-[var(--text-muted)]">No acceptance criteria recorded yet.</p>
         ) : (
-          <ol className="mt-3 space-y-2.5">
+          <ol aria-label="Acceptance criteria" className="mt-3 space-y-2.5">
             {detail.acceptanceCriteria.map((criterion) => (
               <li
                 key={criterion.number}

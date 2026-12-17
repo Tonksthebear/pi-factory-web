@@ -22,8 +22,8 @@ export function ThreadPane({
   onOpenTask,
   onSendMessage,
 }: ThreadPaneProps) {
-  const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
+  const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>({});
+  const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
   const { data: transcript, isLoading } = useThreadTranscript(thread?.id ?? null);
 
   if (!thread) {
@@ -43,16 +43,29 @@ export function ThreadPane({
     );
   }
 
+  const threadId = thread.id;
+  const draft = draftsByThread[threadId] ?? "";
+  const sending = sendingThreadId === threadId;
+
+  const setDraft = (value: string) => {
+    setDraftsByThread((prev) => ({ ...prev, [threadId]: value }));
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
-    setSending(true);
+    setSendingThreadId(threadId);
     try {
-      await onSendMessage(thread.id, trimmed);
-      setDraft("");
+      await onSendMessage(threadId, trimmed);
+      setDraftsByThread((prev) => {
+        if ((prev[threadId] ?? "").trim() !== trimmed) return prev;
+        return { ...prev, [threadId]: "" };
+      });
+    } catch {
+      // Keep the draft intact when delivery fails
     } finally {
-      setSending(false);
+      setSendingThreadId((prev) => (prev === threadId ? null : prev));
     }
   };
 

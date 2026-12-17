@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { PipelineSummary, ProjectSummary, TaskSummary } from "../api";
 import { Button } from "./ui/Button";
 import { ModalDialog } from "./ui/Dialog";
@@ -43,16 +43,28 @@ export function CreateItemDialog({
   const [body, setBody] = useState("");
   const [pipeline, setPipeline] = useState(pipelines[0]?.id ?? "standard");
   const [parentKey, setParentKey] = useState("");
+  const prevModeRef = useRef<CreateDialogMode>(null);
 
   useEffect(() => {
-    if (mode) {
+    if (mode && prevModeRef.current !== mode) {
       setProjectId(defaultProjectId ?? projects[0]?.id ?? "");
       setTitle("");
       setBody("");
       setPipeline(pipelines[0]?.id ?? "standard");
       setParentKey("");
     }
+    prevModeRef.current = mode;
   }, [mode, defaultProjectId, projects, pipelines]);
+
+  useEffect(() => {
+    if (!mode) return;
+    if (!projectId && projects[0]?.id) {
+      setProjectId(defaultProjectId ?? projects[0].id);
+    }
+    if (!pipeline && pipelines[0]?.id) {
+      setPipeline(pipelines[0].id);
+    }
+  }, [mode, projectId, pipeline, defaultProjectId, projects, pipelines]);
 
   const projectGoals = goals.filter((g) => g.projectId === projectId);
   const isTask = mode === "task";

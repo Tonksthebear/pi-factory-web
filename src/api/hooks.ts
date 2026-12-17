@@ -5,8 +5,20 @@ import {
   type UseMutationResult,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import { createContext, createElement, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { defaultFactoryClient, type FactoryClient } from "./client";
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  defaultFactoryClient,
+  type FactoryClient,
+  type WsConnectionHandle,
+} from "./client";
 import type {
   BootstrapResponse,
   ConnectionState,
@@ -93,7 +105,8 @@ export function useOperationMutation(): UseMutationResult<
       const payloadRecord = variables.payload as Record<string, unknown>;
       const taskKey =
         result.taskKey ??
-        (typeof payloadRecord.taskKey === "string" ? payloadRecord.taskKey : undefined);
+        (typeof payloadRecord.taskKey === "string" ? payloadRecord.taskKey : undefined) ??
+        (typeof payloadRecord.key === "string" ? payloadRecord.key : undefined);
       if (taskKey) {
         void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.taskDetail(taskKey) });
       }
@@ -110,34 +123,51 @@ export function useOperationMutation(): UseMutationResult<
   });
 }
 
-export function useFactoryRealtime(onFrame?: (frame: WsFrame) => void): ConnectionState {
+export function useFactoryRealtime(
+  selectedThreadId: string | null = null,
+  onFrame?: (frame: WsFrame) => void,
+): { connectionState: ConnectionState; offlineFallback: boolean } {
   const client = useFactoryClient();
   const queryClient = useQueryClient();
   const [connectionState, setConnectionState] = useState<ConnectionState>(() =>
-    client.isDemoMode() ? "demo" : "connecting",
+    client.isExplicitDemoMode() ? "demo" : "connecting",
   );
-  const [isDemo, setIsDemo] = useState<boolean>(() => client.isDemoMode());
+  const [offlineFallback, setOfflineFallback] = useState<boolean>(() =>
+    client.isOfflineFallback(),
+  );
   const onFrameRef = useRef(onFrame);
   onFrameRef.current = onFrame;
+  const handleRef = useRef<WsConnectionHandle | null>(null);
+  const selectedThreadRef = useRef<string | null>(selectedThreadId);
+  selectedThreadRef.current = selectedThreadId;
 
   useEffect(() => {
-    return client.onDemoModeChange((demo) => {
-      setIsDemo(demo);
-      if (demo) {
-        setConnectionState("demo");
-      }
+    return client.onOfflineFallbackChange((fallback) => {
+      setOfflineFallback(fallback);
     });
   }, [client]);
 
   useEffect(() => {
-    if (isDemo) {
+    if (client.isExplicitDemoMode()) {
       setConnectionState("demo");
       return;
     }
 
+    let hadDisconnectOrFallback = client.isOfflineFallback();
+    let hasConnectedOnce = false;
+
     const handle = client.connectWebSocket({
       onStateChange: (next) => {
         setConnectionState(next);
+        if (next === "reconnecting" || next === "disconnected") {
+          hadDisconnectOrFallback = true;
+        } else if (next === "connected") {
+          if (hasConnectedOnce || hadDisconnectOrFallback) {
+            void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.all });
+          }
+          hasConnectedOnce = true;
+          hadDisconnectOrFallback = false;
+        }
       },
       onFrame: (frame) => {
         if (frame.type === "event") {
@@ -167,10 +197,20 @@ export function useFactoryRealtime(onFrame?: (frame: WsFrame) => void): Connecti
       },
     });
 
+    handleRef.current = handle;
+    if (selectedThreadRef.current) {
+      handle.subscribeThread(selectedThreadRef.current);
+    }
+
     return () => {
+      handleRef.current = null;
       handle.close();
     };
-  }, [client, isDemo, queryClient]);
+  }, [client, queryClient]);
 
-  return connectionState;
+  useEffect(() => {
+    handleRef.current?.subscribeThread(selectedThreadId);
+  }, [selectedThreadId]);
+
+  return { connectionState, offlineFallback };
 }

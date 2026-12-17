@@ -9,6 +9,7 @@ import { useCallback, useMemo, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { toast } from "sonner";
 import {
+  isPersonHeldCard,
   useBootstrap,
   useFactoryRealtime,
   useOperationMutation,
@@ -34,19 +35,26 @@ import { WorkTab } from "./WorkTab";
 
 type CenterTab = "today" | "work" | "agents";
 
-function connectionBadge(state: ConnectionState): { label: string; variant: "success" | "warning" | "muted" | "accent" } {
-  switch (state) {
-    case "connected":
-      return { label: "Live", variant: "success" };
-    case "demo":
-      return { label: "Demo mode", variant: "accent" };
-    case "reconnecting":
-      return { label: "Reconnecting", variant: "warning" };
-    case "connecting":
-      return { label: "Connecting", variant: "muted" };
-    default:
-      return { label: "Offline", variant: "warning" };
+function connectionBadge(
+  state: ConnectionState,
+  offlineFallback: boolean,
+): { label: string; variant: "success" | "warning" | "muted" | "accent" } {
+  if (state === "connected") {
+    return { label: "Live", variant: "success" };
   }
+  if (state === "demo") {
+    return { label: "Demo mode", variant: "accent" };
+  }
+  if (offlineFallback) {
+    return { label: "Offline · demo", variant: "warning" };
+  }
+  if (state === "reconnecting") {
+    return { label: "Reconnecting", variant: "warning" };
+  }
+  if (state === "connecting") {
+    return { label: "Connecting", variant: "muted" };
+  }
+  return { label: "Offline", variant: "warning" };
 }
 
 export function Workspace() {
@@ -67,22 +75,24 @@ export function Workspace() {
 
   const handleWsFrame = useCallback((frame: WsFrame) => {
     if (frame.type !== "event") return;
-    if (frame.event.kind === "card_opened") {
+    const description = frame.event.body ?? frame.event.summary;
+    const kind = frame.event.kind;
+    if (kind === "card" || kind === "card_opened") {
       toast.info(frame.event.title ?? "New card needs you", {
-        description: frame.event.summary,
+        description,
       });
-    } else if (frame.event.kind === "task_merged") {
+    } else if (kind === "merged" || kind === "task_merged") {
       toast.success(frame.event.title ?? "Task merged", {
-        description: frame.event.summary,
+        description,
       });
-    } else if (frame.event.kind === "delegate_note") {
+    } else if (kind === "tell-person" || kind === "delegate_note") {
       toast(frame.event.title ?? "Note from delegate", {
-        description: frame.event.summary,
+        description,
       });
     }
   }, []);
 
-  const connectionState = useFactoryRealtime(handleWsFrame);
+  const { connectionState, offlineFallback } = useFactoryRealtime(selectedThreadId, handleWsFrame);
 
   const projects = data?.projects ?? [];
   const allTasks = data?.tasks ?? [];
@@ -97,7 +107,10 @@ export function Workspace() {
   );
 
   const filteredCards = useMemo(
-    () => (selectedProjectId ? allCards.filter((c) => c.projectId === selectedProjectId) : allCards),
+    () =>
+      allCards.filter(
+        (c) => isPersonHeldCard(c) && (!selectedProjectId || c.projectId === selectedProjectId),
+      ),
     [allCards, selectedProjectId],
   );
 
@@ -187,17 +200,19 @@ export function Workspace() {
 
   const handleSendMessage = useCallback(
     async (threadId: string, message: string) => {
+      const targetThread = allThreads.find((th) => th.id === threadId);
       try {
         await opMutation.mutateAsync({
-          name: "message",
-          payload: { threadId, message },
+          name: "tell",
+          payload: { threadId, taskKey: targetThread?.taskKey, message },
         });
         toast.success("Message sent");
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to send message");
+        throw err;
       }
     },
-    [opMutation],
+    [allThreads, opMutation],
   );
 
   const handleCreateTask = useCallback(
@@ -251,7 +266,7 @@ export function Workspace() {
         ? "1 card needs you"
         : `${filteredCards.length} cards need you`;
 
-  const conn = connectionBadge(connectionState);
+  const conn = connectionBadge(connectionState, offlineFallback);
 
   const heroHeader = (
     <header className="border-b border-[var(--border)] bg-[var(--surface)] px-4 py-3.5 sm:px-5">
@@ -424,6 +439,7 @@ export function Workspace() {
             <Sidebar
               projects={projects}
               tasks={allTasks}
+              openCards={allCards}
               selectedProjectId={selectedProjectId}
               selectedTaskKey={selectedTaskKey}
               onSelectProject={handleSelectProject}
@@ -521,6 +537,7 @@ export function Workspace() {
               <Sidebar
                 projects={projects}
                 tasks={allTasks}
+                openCards={allCards}
                 selectedProjectId={selectedProjectId}
                 selectedTaskKey={selectedTaskKey}
                 onSelectProject={handleSelectProject}
@@ -534,9 +551,7 @@ export function Workspace() {
             openCardCount={filteredCards.length}
             onChange={(tab) => {
               setMobileTab(tab);
-              if (tab !== "work" && tab !== "today") {
-                setSelectedTaskKey(null);
-              }
+              setSelectedTaskKey(null);
             }}
           />
         </div>
