@@ -1,8 +1,11 @@
-import { FactoryApiError } from "./client";
-import { isPersonHeldCard, type WsEventFrame } from "./types";
+import { requestFactoryJson } from "./client";
+import { isPersonHeldCard, type CardItem, type WsEventFrame } from "./types";
 
 export const LOCAL_NOTIFICATIONS_STORAGE_KEY = "pi-factory-notifications-enabled";
+export const UNCONFIRMED_PUSH_ENDPOINT_KEY = "pi-factory-push-unconfirmed-endpoint";
+export const PENDING_UNSUBSCRIBE_ENDPOINT_KEY = "pi-factory-push-pending-unsubscribe";
 export const FACTORY_NAVIGATE_EVENT = "factory:navigate";
+const SERVICE_WORKER_PATH = "/sw.js";
 
 export interface VapidKeyResponse {
   publicKey: string;
@@ -16,6 +19,14 @@ export interface PushSubscriptionPayload {
     auth: string;
   };
   label?: string;
+}
+
+export interface PushTestResponse {
+  ok?: boolean;
+  sent?: number;
+  failed?: number;
+  error?: string;
+  message?: string;
 }
 
 export type NotificationMode = "off" | "web-push" | "local" | "blocked";
@@ -47,12 +58,12 @@ export interface FactoryNavigateMessage {
 }
 
 export interface PushApiOptions {
-  baseUrl?: string;
   fetchImpl?: typeof fetch;
-  swUrl?: string;
   label?: string;
   registration?: ServiceWorkerRegistration | null;
   visibilityState?: DocumentVisibilityState;
+  location?: Pick<Location, "protocol" | "hostname">;
+  resolveCard?: (event: WsEventFrame["event"]) => Promise<CardItem | null>;
 }
 
 export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
@@ -105,6 +116,17 @@ export function serializePushSubscription(
   };
 }
 
+export function isLoopbackHttpOrigin(
+  loc: Pick<Location, "protocol" | "hostname"> | undefined =
+    typeof window !== "undefined" ? window.location : undefined,
+): boolean {
+  if (!loc) return false;
+  return (
+    loc.protocol === "http:" &&
+    (loc.hostname === "127.0.0.1" || loc.hostname === "localhost" || loc.hostname === "[::1]")
+  );
+}
+
 export function isIosNonStandalone(
   nav:
     | (Pick<Navigator, "userAgent" | "platform" | "maxTouchPoints"> & { standalone?: boolean })
@@ -152,6 +174,12 @@ export function parseNotificationNavigation(input: {
       const parsed = new URL(input.url, origin);
       if (!taskKey) {
         taskKey = parsed.searchParams.get("task")?.trim() || undefined;
+        if (!taskKey) {
+          const match = parsed.pathname.match(/^\/tasks\/([^/?#]+)/);
+          if (match?.[1]) {
+            taskKey = decodeURIComponent(match[1]).trim() || undefined;
+          }
+        }
       }
       if (!cardId) {
         cardId = parsed.searchParams.get("card")?.trim() || undefined;
@@ -171,7 +199,7 @@ export function buildWsNotificationPayload(frame: WsEventFrame): NotificationPay
   const url = buildNotificationUrl(event.taskKey, event.cardId);
 
   if (kind === "card_opened" || kind === "card") {
-    if (event.holder !== undefined && !isPersonHeldCard({ holder: event.holder })) {
+    if (event.holder === undefined || !isPersonHeldCard({ holder: event.holder })) {
       return null;
     }
     return {
@@ -214,77 +242,57 @@ export function buildWsNotificationPayload(frame: WsEventFrame): NotificationPay
   return null;
 }
 
-function readLocalPreference(): boolean {
-  if (typeof window === "undefined") return false;
+function readStorage(key: string): string | null {
+  if (typeof window === "undefined") return null;
   try {
-    return window.localStorage.getItem(LOCAL_NOTIFICATIONS_STORAGE_KEY) === "true";
+    return window.localStorage.getItem(key);
   } catch {
-    return false;
+    return null;
   }
 }
 
-function writeLocalPreference(enabled: boolean): void {
+function writeStorage(key: string, value: string | null): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(LOCAL_NOTIFICATIONS_STORAGE_KEY, enabled ? "true" : "false");
+    if (value === null) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, value);
+    }
   } catch {
     // Ignore storage failures in restricted browsing contexts
   }
 }
 
-async function requestPushJson<T>(
-  path: string,
-  init: RequestInit | undefined,
-  options: PushApiOptions = {},
-): Promise<T> {
-  const baseUrl = (options.baseUrl ?? "").replace(/\/$/, "");
-  const fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
-  const response = await fetchImpl(`${baseUrl}${path}`, {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+function readLocalPreference(): boolean {
+  return readStorage(LOCAL_NOTIFICATIONS_STORAGE_KEY) === "true";
+}
 
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const errBody = (await response.json()) as {
-        error?: string;
-        message?: string;
-        text?: string;
-      };
-      detail = errBody.error ?? errBody.message ?? errBody.text ?? detail;
-    } catch {
-      // Ignore parse failures on non-JSON error bodies
-    }
-    throw new FactoryApiError(`Request failed (${response.status}): ${detail}`, response.status);
-  }
-
-  const text = typeof response.text === "function" ? await response.text() : "";
-  if (!text) return {} as T;
-  return JSON.parse(text) as T;
+function writeLocalPreference(enabled: boolean): void {
+  writeStorage(LOCAL_NOTIFICATIONS_STORAGE_KEY, enabled ? "true" : "false");
 }
 
 export async function fetchVapidPublicKey(
   options: PushApiOptions = {},
 ): Promise<VapidKeyResponse> {
-  return requestPushJson<VapidKeyResponse>("/api/push/vapid-key", { method: "GET" }, options);
+  return requestFactoryJson<VapidKeyResponse>(
+    "/api/push/vapid-key",
+    { method: "GET" },
+    options.fetchImpl,
+  );
 }
 
 export async function subscribePushOnServer(
   payload: PushSubscriptionPayload,
   options: PushApiOptions = {},
 ): Promise<{ ok?: boolean }> {
-  return requestPushJson<{ ok?: boolean }>(
+  return requestFactoryJson<{ ok?: boolean }>(
     "/api/push/subscribe",
     {
       method: "POST",
       body: JSON.stringify(payload),
     },
-    options,
+    options.fetchImpl,
   );
 }
 
@@ -292,55 +300,88 @@ export async function unsubscribePushOnServer(
   endpoint: string,
   options: PushApiOptions = {},
 ): Promise<{ ok?: boolean }> {
-  return requestPushJson<{ ok?: boolean }>(
+  return requestFactoryJson<{ ok?: boolean }>(
     "/api/push/subscribe",
     {
       method: "DELETE",
       body: JSON.stringify({ endpoint }),
     },
-    options,
+    options.fetchImpl,
   );
 }
 
 export async function sendServerTestPush(
   endpoint?: string,
   options: PushApiOptions = {},
-): Promise<{ ok?: boolean }> {
-  return requestPushJson<{ ok?: boolean }>(
+): Promise<PushTestResponse> {
+  return requestFactoryJson<PushTestResponse>(
     "/api/push/test",
     {
       method: "POST",
       body: JSON.stringify(endpoint ? { endpoint } : {}),
     },
-    options,
+    options.fetchImpl,
   );
 }
 
-export async function registerServiceWorker(
-  swUrl = "/sw.js",
-): Promise<ServiceWorkerRegistration | null> {
+export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
     return null;
   }
   try {
-    return await navigator.serviceWorker.register(swUrl);
+    return await navigator.serviceWorker.register(SERVICE_WORKER_PATH);
   } catch {
     return null;
   }
 }
 
-export async function getExistingServiceWorkerRegistration(
-  swUrl = "/sw.js",
-): Promise<ServiceWorkerRegistration | null> {
+export async function getExistingServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
     return null;
   }
   try {
-    const existing = await navigator.serviceWorker.getRegistration(swUrl);
+    const existing = await navigator.serviceWorker.getRegistration(SERVICE_WORKER_PATH);
     return existing ?? (await navigator.serviceWorker.getRegistration()) ?? null;
   } catch {
     return null;
   }
+}
+
+export async function getReadyServiceWorkerRegistration(
+  existing?: ServiceWorkerRegistration | null,
+): Promise<ServiceWorkerRegistration | null> {
+  if (existing !== undefined) {
+    if (existing?.active) return existing;
+    if (
+      typeof navigator !== "undefined" &&
+      "serviceWorker" in navigator &&
+      navigator.serviceWorker.ready
+    ) {
+      try {
+        const ready = await navigator.serviceWorker.ready;
+        if (ready?.active) return ready;
+      } catch {
+        // Fall through
+      }
+    }
+    return null;
+  }
+
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+    return null;
+  }
+
+  const reg = (await getExistingServiceWorkerRegistration()) ?? (await registerServiceWorker());
+  if (reg?.active) return reg;
+  if (navigator.serviceWorker.ready) {
+    try {
+      const ready = await navigator.serviceWorker.ready;
+      if (ready?.active) return ready;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function getNotificationPermission(): NotificationPermission | "unsupported" {
@@ -361,12 +402,12 @@ export async function getNotificationStatus(
     options.registration !== undefined
       ? options.registration
       : hasSw
-        ? await getExistingServiceWorkerRegistration(options.swUrl)
+        ? await getExistingServiceWorkerRegistration()
         : null;
   const pushSupported = Boolean(
     !iosNonStandalone &&
       hasSw &&
-      (typeof window !== "undefined" && "PushManager" in window || registration?.pushManager),
+      ((typeof window !== "undefined" && "PushManager" in window) || registration?.pushManager),
   );
 
   if (permission === "denied") {
@@ -379,10 +420,13 @@ export async function getNotificationStatus(
     };
   }
 
+  const unconfirmedEndpoint = readStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY);
+  const pendingUnsubscribeEndpoint = readStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY);
+
   if (permission === "granted" && registration?.pushManager) {
     try {
       const subscription = await registration.pushManager.getSubscription();
-      if (subscription) {
+      if (subscription && subscription.endpoint !== unconfirmedEndpoint) {
         return {
           mode: "web-push",
           permission,
@@ -395,6 +439,17 @@ export async function getNotificationStatus(
     } catch {
       // Ignore getSubscription failures on unsupported origins
     }
+  }
+
+  if (pendingUnsubscribeEndpoint) {
+    return {
+      mode: "web-push",
+      permission,
+      isIosNonStandalone: iosNonStandalone,
+      pushSupported,
+      localSupported,
+      endpoint: pendingUnsubscribeEndpoint,
+    };
   }
 
   if (permission === "granted" && readLocalPreference()) {
@@ -420,6 +475,8 @@ export async function enableNotifications(
   options: PushApiOptions = {},
 ): Promise<NotificationStatus> {
   const iosNonStandalone = isIosNonStandalone();
+  const canFallbackLocal = isLoopbackHttpOrigin(options.location);
+
   if (typeof Notification === "undefined") {
     throw new Error("Notifications are not supported in this browser");
   }
@@ -452,37 +509,65 @@ export async function enableNotifications(
   }
 
   const registration =
-    options.registration !== undefined
-      ? options.registration
-      : await registerServiceWorker(options.swUrl);
+    options.registration !== undefined ? options.registration : await registerServiceWorker();
+
+  let webPushError: unknown = null;
 
   if (!iosNonStandalone && registration?.pushManager) {
+    let createdSubscription: PushSubscription | null = null;
     try {
       const vapid = await fetchVapidPublicKey(options);
-      if (vapid.publicKey) {
-        let subscription = await registration.pushManager.getSubscription();
-        if (!subscription) {
-          subscription = await registration.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(vapid.publicKey),
-          });
-        }
-        const payload = serializePushSubscription(subscription, options.label);
-        await subscribePushOnServer(payload, options);
-        writeLocalPreference(false);
-        return {
-          mode: "web-push",
-          permission,
-          isIosNonStandalone: iosNonStandalone,
-          pushSupported: true,
-          localSupported: true,
-          endpoint: subscription.endpoint,
-        };
+      if (!vapid.publicKey) {
+        throw new Error("Server did not return a VAPID public key");
       }
-    } catch {
-      // Fall back cleanly to local notifications when PushManager or VAPID is unavailable
-      // (for example on plain HTTP http://127.0.0.1).
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapid.publicKey),
+        });
+        createdSubscription = subscription;
+      }
+      const payload = serializePushSubscription(subscription, options.label);
+      await subscribePushOnServer(payload, options);
+      writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
+      writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, null);
+      writeLocalPreference(false);
+      return {
+        mode: "web-push",
+        permission,
+        isIosNonStandalone: iosNonStandalone,
+        pushSupported: true,
+        localSupported: true,
+        endpoint: subscription.endpoint,
+      };
+    } catch (err) {
+      webPushError = err;
+      if (createdSubscription) {
+        try {
+          const rolledBack = await createdSubscription.unsubscribe();
+          writeStorage(
+            UNCONFIRMED_PUSH_ENDPOINT_KEY,
+            rolledBack ? null : createdSubscription.endpoint,
+          );
+        } catch {
+          writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, createdSubscription.endpoint);
+        }
+      }
     }
+  } else {
+    webPushError = new Error(
+      iosNonStandalone
+        ? "Add to Home Screen to enable iOS push notifications"
+        : "Web Push is not supported in this browser",
+    );
+  }
+
+  if (!canFallbackLocal) {
+    writeLocalPreference(false);
+    throw webPushError instanceof Error
+      ? webPushError
+      : new Error("Failed to enable Web Push notifications");
   }
 
   writeLocalPreference(true);
@@ -503,23 +588,47 @@ export async function disableNotifications(
   const registration =
     options.registration !== undefined
       ? options.registration
-      : await getExistingServiceWorkerRegistration(options.swUrl);
+      : await getExistingServiceWorkerRegistration();
 
+  let subscription: PushSubscription | null = null;
   if (registration?.pushManager) {
     try {
-      const subscription = await registration.pushManager.getSubscription();
-      if (subscription) {
-        const endpoint = subscription.endpoint;
-        try {
-          await unsubscribePushOnServer(endpoint, options);
-        } catch {
-          // Always unsubscribe locally even if the daemon is temporarily unreachable
-        }
-        await subscription.unsubscribe();
-      }
+      subscription = await registration.pushManager.getSubscription();
     } catch {
-      // Ignore unsubscribe errors when PushManager is unavailable
+      subscription = null;
     }
+  }
+
+  const endpoint = subscription?.endpoint ?? readStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY);
+  if (endpoint) {
+    try {
+      await unsubscribePushOnServer(endpoint, options);
+      writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, null);
+    } catch (err) {
+      writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, endpoint);
+      throw new Error(
+        err instanceof Error
+          ? `Failed to remove push subscription from server: ${err.message}`
+          : "Failed to remove push subscription from server",
+      );
+    }
+  }
+
+  if (subscription) {
+    let removed = false;
+    try {
+      removed = await subscription.unsubscribe();
+    } catch (err) {
+      throw new Error(
+        err instanceof Error
+          ? `Failed to unsubscribe push notifications in browser: ${err.message}`
+          : "Failed to unsubscribe push notifications in browser",
+      );
+    }
+    if (!removed) {
+      throw new Error("Browser failed to unsubscribe push notifications");
+    }
+    writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
   }
 
   return getNotificationStatus({ ...options, registration });
@@ -532,11 +641,6 @@ export async function showLocalNotification(
   if (typeof Notification === "undefined" || Notification.permission !== "granted") {
     return;
   }
-
-  const registration =
-    options.registration !== undefined
-      ? options.registration
-      : await getExistingServiceWorkerRegistration(options.swUrl);
 
   const notificationOptions: NotificationOptions = {
     body: payload.body,
@@ -551,9 +655,14 @@ export async function showLocalNotification(
     },
   };
 
-  if (registration && typeof registration.showNotification === "function") {
-    await registration.showNotification(payload.title, notificationOptions);
-    return;
+  const readyReg = await getReadyServiceWorkerRegistration(options.registration);
+  if (readyReg && typeof readyReg.showNotification === "function") {
+    try {
+      await readyReg.showNotification(payload.title, notificationOptions);
+      return;
+    } catch {
+      // Fall back to Window Notification API if SW showNotification rejects.
+    }
   }
 
   const notification = new Notification(payload.title, notificationOptions);
@@ -580,7 +689,18 @@ export async function sendTestNotification(
   options: PushApiOptions = {},
 ): Promise<void> {
   if (status.mode === "web-push") {
-    await sendServerTestPush(status.endpoint, options);
+    const res = await sendServerTestPush(status.endpoint, options);
+    if (res.ok === false) {
+      throw new Error(res.error ?? res.message ?? "Test push notification failed");
+    }
+    if (typeof res.sent === "number" && res.sent <= 0) {
+      if (typeof res.failed === "number" && res.failed > 0) {
+        throw new Error(
+          `Test push failed to deliver (0 sent, ${res.failed} failed)`,
+        );
+      }
+      throw new Error("No push subscriptions received the test notification");
+    }
     return;
   }
 
@@ -617,11 +737,48 @@ export async function maybeNotifyWsEvent(
     return false;
   }
 
-  const payload = buildWsNotificationPayload(frame);
+  let effectiveFrame = frame;
+  const { event } = frame;
+  if (event.kind === "card_opened" || event.kind === "card") {
+    if (event.holder !== undefined && !isPersonHeldCard({ holder: event.holder })) {
+      return false;
+    }
+    if (event.holder === undefined || !event.cardId) {
+      if (!options.resolveCard) {
+        return false;
+      }
+      let resolvedCard: CardItem | null = null;
+      try {
+        resolvedCard = await options.resolveCard(event);
+      } catch {
+        return false;
+      }
+      if (!resolvedCard || !isPersonHeldCard(resolvedCard)) {
+        return false;
+      }
+      effectiveFrame = {
+        type: "event",
+        event: {
+          ...event,
+          holder: resolvedCard.holder,
+          cardId: resolvedCard.id,
+          taskKey: resolvedCard.taskKey ?? event.taskKey,
+          title: event.title ?? resolvedCard.title,
+          body: event.body ?? (event.summary || resolvedCard.summary),
+        },
+      };
+    }
+  }
+
+  const payload = buildWsNotificationPayload(effectiveFrame);
   if (!payload) {
     return false;
   }
 
-  await showLocalNotification(payload, options);
-  return true;
+  try {
+    await showLocalNotification(payload, options);
+    return true;
+  } catch {
+    return false;
+  }
 }

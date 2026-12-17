@@ -8,19 +8,57 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-function buildTargetUrl(data) {
-  if (data && typeof data.url === "string" && data.url.trim().length > 0) {
-    return data.url.trim();
+function extractNavTarget(data) {
+  let taskKey =
+    data && typeof data.taskKey === "string" && data.taskKey.trim().length > 0
+      ? data.taskKey.trim()
+      : undefined;
+  let cardId =
+    data && typeof data.cardId === "string" && data.cardId.trim().length > 0
+      ? data.cardId.trim()
+      : undefined;
+
+  const rawUrl =
+    data && typeof data.url === "string" && data.url.trim().length > 0
+      ? data.url.trim()
+      : undefined;
+
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl, self.location.origin);
+      if (!taskKey) {
+        const queryTask = parsed.searchParams.get("task");
+        if (queryTask && queryTask.trim()) {
+          taskKey = queryTask.trim();
+        } else {
+          const match = parsed.pathname.match(/^\/tasks\/([^/?#]+)/);
+          if (match && match[1]) {
+            taskKey = decodeURIComponent(match[1]).trim() || undefined;
+          }
+        }
+      }
+      if (!cardId) {
+        const queryCard = parsed.searchParams.get("card");
+        if (queryCard && queryCard.trim()) {
+          cardId = queryCard.trim();
+        }
+      }
+    } catch {
+      // Ignore malformed URLs and rely on explicit taskKey/cardId fields.
+    }
   }
+
   const params = new URLSearchParams();
-  if (data && typeof data.taskKey === "string" && data.taskKey.trim().length > 0) {
-    params.set("task", data.taskKey.trim());
+  if (taskKey) {
+    params.set("task", taskKey);
   }
-  if (data && typeof data.cardId === "string" && data.cardId.trim().length > 0) {
-    params.set("card", data.cardId.trim());
+  if (cardId) {
+    params.set("card", cardId);
   }
   const query = params.toString();
-  return query ? `/?${query}` : "/";
+  const url = query ? `/?${query}` : rawUrl || "/";
+
+  return { taskKey, cardId, url };
 }
 
 function parsePushPayload(pushEvent) {
@@ -35,13 +73,14 @@ function parsePushPayload(pushEvent) {
   try {
     const parsed = pushEvent.data.json();
     if (parsed && typeof parsed === "object") {
+      const target = extractNavTarget(parsed);
       return {
         title: typeof parsed.title === "string" && parsed.title ? parsed.title : "pi-factory",
         body: typeof parsed.body === "string" ? parsed.body : "",
         tag: typeof parsed.tag === "string" ? parsed.tag : undefined,
-        taskKey: typeof parsed.taskKey === "string" ? parsed.taskKey : undefined,
-        cardId: typeof parsed.cardId === "string" ? parsed.cardId : undefined,
-        url: buildTargetUrl(parsed),
+        taskKey: target.taskKey,
+        cardId: target.cardId,
+        url: target.url,
         kind: typeof parsed.kind === "string" ? parsed.kind : "event",
       };
     }
@@ -80,8 +119,8 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = (event.notification && event.notification.data) || {};
-  const relativeUrl = buildTargetUrl(data);
-  const resolvedUrl = new URL(relativeUrl, self.location.origin).href;
+  const target = extractNavTarget(data);
+  const resolvedUrl = new URL(target.url, self.location.origin).href;
 
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async (windowClients) => {
@@ -100,9 +139,9 @@ self.addEventListener("notificationclick", (event) => {
         }
         sameOriginClient.postMessage({
           type: "factory:navigate",
-          taskKey: data.taskKey,
-          cardId: data.cardId,
-          url: relativeUrl,
+          taskKey: target.taskKey,
+          cardId: target.cardId,
+          url: target.url,
         });
         return;
       }

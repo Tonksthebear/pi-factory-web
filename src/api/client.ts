@@ -52,6 +52,42 @@ export class FactoryApiError extends Error {
   }
 }
 
+export async function requestFactoryJson<T>(
+  url: string,
+  init?: RequestInit,
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+): Promise<T> {
+  const response = await fetchImpl(url, {
+    ...init,
+    headers: {
+      Accept: "application/json",
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const errBody = (await response.json()) as {
+        error?: string;
+        message?: string;
+        text?: string;
+      };
+      detail = errBody.error ?? errBody.message ?? errBody.text ?? detail;
+    } catch {
+      // Ignore body parse failure on error responses
+    }
+    throw new FactoryApiError(`Request failed (${response.status}): ${detail}`, response.status);
+  }
+
+  if (response.status === 204) {
+    return {} as T;
+  }
+
+  return (await response.json()) as T;
+}
+
 export function getDemoPresetFromQuery(): DemoPreset {
   if (typeof window === "undefined") return "default";
   try {
@@ -145,31 +181,7 @@ export class FactoryClient {
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const response = await this.fetchImpl(this.apiUrl(path), {
-      ...init,
-      headers: {
-        Accept: "application/json",
-        ...(init?.body ? { "Content-Type": "application/json" } : {}),
-        ...(init?.headers ?? {}),
-      },
-    });
-
-    if (!response.ok) {
-      let detail = response.statusText;
-      try {
-        const errBody = (await response.json()) as {
-          error?: string;
-          message?: string;
-          text?: string;
-        };
-        detail = errBody.error ?? errBody.message ?? errBody.text ?? detail;
-      } catch {
-        // Ignore body parse failure on error responses
-      }
-      throw new FactoryApiError(`Request failed (${response.status}): ${detail}`, response.status);
-    }
-
-    return (await response.json()) as T;
+    return requestFactoryJson<T>(this.apiUrl(path), init, this.fetchImpl);
   }
 
   private canFallbackOnError(error: unknown): boolean {

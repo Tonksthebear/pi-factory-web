@@ -46,6 +46,7 @@ export interface TaskDashboardProps {
   allThreads: ThreadSummary[];
   selectedThreadId: string | null;
   highlightedCardId?: string | null;
+  highlightRequestKey?: number;
   busyCardIds: Readonly<Record<string, boolean>>;
   onGoHome: () => void;
   onSelectProject: (projectId: string) => void;
@@ -97,6 +98,7 @@ export function TaskDashboard({
   allThreads,
   selectedThreadId,
   highlightedCardId,
+  highlightRequestKey,
   busyCardIds,
   onGoHome,
   onSelectProject,
@@ -109,14 +111,33 @@ export function TaskDashboard({
   const { data: detail, isLoading, isError, error } = useTaskDetail(taskKey);
   const [activeTab, setActiveTab] = useState<DashboardSubTab>("overview");
   const highlightedCardRef = useRef<HTMLDivElement | null>(null);
+  const handledTabRequestRef = useRef<string | null>(null);
+  const handledScrollRequestRef = useRef<string | null>(null);
+
+  const highlightRequestId = highlightedCardId
+    ? `${highlightedCardId}:${highlightRequestKey ?? 0}`
+    : null;
 
   useEffect(() => {
-    if (!highlightedCardId || !detail) return;
+    if (!highlightRequestId || !highlightedCardId || !detail) return;
+    if (handledTabRequestRef.current === highlightRequestId) return;
     if (detail.openCards.some((card) => card.id === highlightedCardId)) {
-      setActiveTab("overview");
-      highlightedCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      handledTabRequestRef.current = highlightRequestId;
+      if (activeTab !== "overview") {
+        setActiveTab("overview");
+      }
     }
-  }, [highlightedCardId, detail]);
+  }, [highlightRequestId, highlightedCardId, detail, activeTab]);
+
+  useEffect(() => {
+    if (!highlightRequestId || !highlightedCardId || !detail || activeTab !== "overview") return;
+    if (handledScrollRequestRef.current === highlightRequestId) return;
+    if (!detail.openCards.some((card) => card.id === highlightedCardId)) return;
+    if (highlightedCardRef.current) {
+      handledScrollRequestRef.current = highlightRequestId;
+      highlightedCardRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightRequestId, highlightedCardId, detail, activeTab]);
 
   const projectName = useMemo(() => {
     if (!detail) return "";
