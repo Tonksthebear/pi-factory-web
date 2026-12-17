@@ -391,10 +391,12 @@ export interface WsEventFrame {
       | "tell-person"
       | "delegate_note"
       | "gate_updated"
+      | "gate_failed"
       | (string & {});
     title?: string;
     summary: string;
     body?: string;
+    holder?: CardHolder;
     taskKey?: string;
     projectId?: string;
     threadId?: string;

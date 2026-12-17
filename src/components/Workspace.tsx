@@ -11,8 +11,10 @@ import { toast } from "sonner";
 import {
   FactoryRealtimeProvider,
   isPersonHeldCard,
+  parseNotificationNavigation,
   useBootstrap,
   useFactoryRealtime,
+  useNotifications,
   useOperationMutation,
   type CardItem,
   type ConnectionState,
@@ -27,6 +29,7 @@ import { AgentsTab } from "./AgentsTab";
 import { CommandPalette } from "./CommandPalette";
 import { CreateItemDialog } from "./CreateItemDialog";
 import { MobileNav, type MobileTab } from "./MobileNav";
+import { NotificationsMenu } from "./NotificationsMenu";
 import { Sidebar } from "./Sidebar";
 import { isRunningTask, type WorkFilter } from "./statusHelpers";
 import { TaskDashboard } from "./TaskDashboard";
@@ -71,11 +74,33 @@ export function Workspace() {
   const { data, isLoading, isError, error } = useBootstrap();
   const opMutation = useOperationMutation();
 
+  const initialNav = useMemo(
+    () =>
+      parseNotificationNavigation({
+        url: typeof window !== "undefined" ? window.location.href : undefined,
+      }),
+    [],
+  );
+
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [centerTab, setCenterTab] = useState<CenterTab>("today");
-  const [mobileTab, setMobileTab] = useState<MobileTab>("today");
+  const [mobileTab, setMobileTab] = useState<MobileTab>(() =>
+    initialNav.taskKey ? "work" : "today",
+  );
   const [workFilter, setWorkFilter] = useState<WorkFilter>("active");
-  const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
+  const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(
+    () => initialNav.taskKey ?? null,
+  );
+  const [highlightedCardId, setHighlightedCardId] = useState<string | null>(
+    () => initialNav.cardId ?? null,
+  );
+  const [highlightRequestKey, setHighlightRequestKey] = useState(0);
+  const [pendingCardNav, setPendingCardNav] = useState<{
+    cardId: string;
+    taskKey?: string;
+  } | null>(() =>
+    initialNav.cardId ? { cardId: initialNav.cardId, taskKey: initialNav.taskKey } : null,
+  );
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [selectedThreadFallback, setSelectedThreadFallback] = useState<ThreadSummary | null>(null);
   const [threadFocusRequestKey, setThreadFocusRequestKey] = useState(0);
@@ -85,20 +110,32 @@ export function Workspace() {
   const [busyCardIds, setBusyCardIds] = useState<Record<string, boolean>>({});
   const busyCardIdsRef = useRef<Record<string, boolean>>({});
 
-  const handleWsFrame = useCallback((frame: WsFrame) => {
-    if (frame.type !== "event") return;
-    const description = frame.event.body ?? frame.event.summary;
-    const kind = frame.event.kind;
-    if (kind === "merged" || kind === "task_merged") {
-      toast.success(frame.event.title ?? "Task merged", {
-        description,
-      });
-    } else if (kind === "tell-person" || kind === "delegate_note") {
-      toast(frame.event.title ?? "Note from delegate", {
-        description,
-      });
-    }
-  }, []);
+  const navigateRef = useRef<(input: { taskKey?: string; cardId?: string; url?: string }) => void>(
+    () => undefined,
+  );
+
+  const notifications = useNotifications({
+    onNavigate: (input) => navigateRef.current(input),
+  });
+
+  const handleWsFrame = useCallback(
+    (frame: WsFrame) => {
+      if (frame.type !== "event") return;
+      notifications.notifyWsEvent(frame);
+      const description = frame.event.body ?? frame.event.summary;
+      const kind = frame.event.kind;
+      if (kind === "merged" || kind === "task_merged") {
+        toast.success(frame.event.title ?? "Task merged", {
+          description,
+        });
+      } else if (kind === "tell-person" || kind === "delegate_note") {
+        toast(frame.event.title ?? "Note from delegate", {
+          description,
+        });
+      }
+    },
+    [notifications.notifyWsEvent],
+  );
 
   const realtime = useFactoryRealtime(null, handleWsFrame);
   const { connectionState, offlineFallback, subscriptionController } = realtime;
@@ -203,6 +240,77 @@ export function Workspace() {
     },
     [isDesktop, mobileTab],
   );
+
+  const applyCardNavigation = useCallback(
+    (card: CardItem, explicitTaskKey?: string) => {
+      const targetTaskKey = explicitTaskKey ?? card.taskKey;
+      setConsoleZoomed(false);
+      setHighlightedCardId(card.id);
+      setHighlightRequestKey((prev) => prev + 1);
+      if (targetTaskKey) {
+        setSelectedProjectId(null);
+        setSelectedTaskKey(targetTaskKey);
+        if (!isDesktop) {
+          setMobileTab("work");
+        }
+      } else {
+        setSelectedTaskKey(null);
+        setCenterTab("today");
+        if (!isDesktop) {
+          setMobileTab("today");
+        }
+      }
+      if (card.threadId && (isDesktop || !targetTaskKey)) {
+        setSelectedThreadId(card.threadId);
+        setSelectedThreadFallback(null);
+        setThreadFocusRequestKey((prev) => prev + 1);
+      }
+    },
+    [isDesktop],
+  );
+
+  const handleNavigateNotification = useCallback(
+    (input: { taskKey?: string; cardId?: string; url?: string }) => {
+      const target = parseNotificationNavigation(input);
+      if (!target.taskKey && !target.cardId) return;
+
+      if (target.cardId) {
+        const matchedCard = allCards.find((card) => card.id === target.cardId);
+        if (matchedCard) {
+          applyCardNavigation(matchedCard, target.taskKey);
+          setPendingCardNav(null);
+          return;
+        }
+      }
+
+      setConsoleZoomed(false);
+      if (target.taskKey) {
+        setSelectedProjectId(null);
+        setSelectedTaskKey(target.taskKey);
+        if (!isDesktop) {
+          setMobileTab("work");
+        }
+      }
+
+      if (target.cardId) {
+        setHighlightedCardId(target.cardId);
+        setHighlightRequestKey((prev) => prev + 1);
+        setPendingCardNav({ cardId: target.cardId, taskKey: target.taskKey });
+      } else {
+        setPendingCardNav(null);
+      }
+    },
+    [allCards, applyCardNavigation, isDesktop],
+  );
+  navigateRef.current = handleNavigateNotification;
+
+  useEffect(() => {
+    if (!pendingCardNav || allCards.length === 0) return;
+    const matchedCard = allCards.find((card) => card.id === pendingCardNav.cardId);
+    if (!matchedCard) return;
+    applyCardNavigation(matchedCard, pendingCardNav.taskKey);
+    setPendingCardNav(null);
+  }, [pendingCardNav, allCards, applyCardNavigation]);
 
   const handleOpenThread = useCallback(
     (threadId: string, fallbackThread?: ThreadSummary) => {
@@ -446,6 +554,12 @@ export function Workspace() {
             <IconCommand size={14} />
             <span className="hidden sm:inline">Cmd+K</span>
           </Button>
+          <NotificationsMenu
+            status={notifications.status}
+            onEnable={notifications.enable}
+            onDisable={notifications.disable}
+            onSendTest={notifications.sendTest}
+          />
           <Button
             variant="ghost"
             size="icon"
@@ -486,6 +600,8 @@ export function Workspace() {
         allTasks={allTasks}
         allThreads={allThreads}
         selectedThreadId={selectedThreadId}
+        highlightedCardId={highlightedCardId}
+        highlightRequestKey={highlightRequestKey}
         busyCardIds={busyCardIds}
         onGoHome={handleGoHome}
         onSelectProject={(projectId) => handleSelectProject(projectId)}
@@ -527,6 +643,7 @@ export function Workspace() {
             tasks={filteredTasks}
             projects={projects}
             busyCardIds={busyCardIds}
+            highlightedCardId={highlightedCardId}
             onDecideCard={handleDecideCard}
             onOpenThread={handleOpenThread}
             onOpenTask={handleSelectTask}
@@ -631,6 +748,8 @@ export function Workspace() {
                   allTasks={allTasks}
                   allThreads={allThreads}
                   selectedThreadId={selectedThreadId}
+                  highlightedCardId={highlightedCardId}
+                  highlightRequestKey={highlightRequestKey}
                   busyCardIds={busyCardIds}
                   onGoHome={handleGoHome}
                   onSelectProject={(projectId) => handleSelectProject(projectId)}
@@ -649,6 +768,7 @@ export function Workspace() {
                   tasks={filteredTasks}
                   projects={projects}
                   busyCardIds={busyCardIds}
+                  highlightedCardId={highlightedCardId}
                   onDecideCard={handleDecideCard}
                   onOpenThread={handleOpenThread}
                   onOpenTask={handleSelectTask}
