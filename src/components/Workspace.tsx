@@ -78,6 +78,7 @@ export function Workspace() {
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [selectedThreadFallback, setSelectedThreadFallback] = useState<ThreadSummary | null>(null);
+  const [threadFocusRequestKey, setThreadFocusRequestKey] = useState(0);
   const [consoleZoomed, setConsoleZoomed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -160,10 +161,18 @@ export function Workspace() {
 
   const selectedThread = useMemo(() => {
     if (!selectedThreadId) return null;
-    return (
-      allThreads.find((th) => th.id === selectedThreadId) ??
-      (selectedThreadFallback?.id === selectedThreadId ? selectedThreadFallback : null)
-    );
+    const live = allThreads.find((th) => th.id === selectedThreadId) ?? null;
+    const fallback =
+      selectedThreadFallback?.id === selectedThreadId ? selectedThreadFallback : null;
+    if (live && fallback) {
+      return {
+        ...fallback,
+        ...live,
+        taskKey: live.taskKey ?? fallback.taskKey,
+        role: live.role || fallback.role,
+      };
+    }
+    return live ?? fallback;
   }, [allThreads, selectedThreadId, selectedThreadFallback]);
 
   const selectedThreadTask = useMemo(
@@ -196,6 +205,7 @@ export function Workspace() {
     (threadId: string, fallbackThread?: ThreadSummary) => {
       setSelectedThreadId(threadId);
       setSelectedThreadFallback(fallbackThread ?? null);
+      setThreadFocusRequestKey((prev) => prev + 1);
       if (!isDesktop) {
         setMobileTab("threads");
       }
@@ -586,6 +596,7 @@ export function Workspace() {
               busyCardIds={busyCardIds}
               source={dataSource}
               zoomed={consoleZoomed}
+              focusRequestKey={threadFocusRequestKey}
               onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
               onClose={
                 selectedThread
@@ -660,6 +671,7 @@ export function Workspace() {
                   source={dataSource}
                   showBackButton
                   zoomed={consoleZoomed}
+                  focusRequestKey={threadFocusRequestKey}
                   onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
                   onClose={() => {
                     setConsoleZoomed(false);

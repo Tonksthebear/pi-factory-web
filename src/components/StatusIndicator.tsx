@@ -129,16 +129,29 @@ const TASK_STATE_META: Record<TaskVisualState, TaskStateMeta> = {
   },
 };
 
-export function resolveTaskVisualState(
+export type ExecutionPhase =
+  | "shaping"
+  | "drafting"
+  | "queued"
+  | "building"
+  | "gating"
+  | "merging"
+  | "paused"
+  | "done"
+  | "cancelled";
+
+/**
+ * Shared phase/stage interpretation used by both TaskStatusIndicator and PipelineStepper
+ * so the badge and pipeline stepper never disagree on the current execution phase.
+ */
+export function resolveExecutionPhase(
   task: Pick<TaskSummary, "phase" | "paused"> & {
     rawPhase?: string;
     stage?: string;
-    openCardCount?: number;
   },
-): TaskVisualState {
+): ExecutionPhase {
   if (task.phase === "done") return "done";
   if (task.phase === "cancelled") return "cancelled";
-  if ((task.openCardCount ?? 0) > 0) return "needs-you";
   if (task.paused || task.phase === "paused") return "paused";
 
   const raw = (task.rawPhase ?? "").trim().toLowerCase();
@@ -170,6 +183,19 @@ export function resolveTaskVisualState(
   }
 
   return "queued";
+}
+
+export function resolveTaskVisualState(
+  task: Pick<TaskSummary, "phase" | "paused"> & {
+    rawPhase?: string;
+    stage?: string;
+    openCardCount?: number;
+  },
+): TaskVisualState {
+  if (task.phase === "done") return "done";
+  if (task.phase === "cancelled") return "cancelled";
+  if ((task.openCardCount ?? 0) > 0) return "needs-you";
+  return resolveExecutionPhase(task);
 }
 
 export function getTaskStateMeta(state: TaskVisualState): TaskStateMeta {

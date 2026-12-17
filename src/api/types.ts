@@ -187,6 +187,7 @@ export interface TaskDependency {
   key: string;
   title: string;
   phase?: TaskPhase;
+  rawPhase?: string;
   relation: "blocks" | "blocked_by";
 }
 

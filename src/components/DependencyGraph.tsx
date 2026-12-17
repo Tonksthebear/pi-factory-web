@@ -15,7 +15,8 @@ export interface DependencyGraphProps {
 interface DependencyEdge {
   from: string;
   to: string;
-  crossGroup: boolean;
+  fromGroup: string;
+  toGroup: string;
 }
 
 function groupIntoDependencyLayers(tasks: TaskSummary[]): TaskSummary[][] {
@@ -90,6 +91,59 @@ function ConnectorArrow({ label }: { label: string }) {
   );
 }
 
+function PairwiseEdgeList({
+  edges,
+  taskByKey,
+  onSelectTask,
+  heading,
+}: {
+  edges: DependencyEdge[];
+  taskByKey: Map<string, TaskSummary>;
+  onSelectTask: (taskKey: string) => void;
+  heading: string;
+}) {
+  if (edges.length === 0) return null;
+
+  return (
+    <div className="space-y-1.5">
+      <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
+        {heading} ({edges.length})
+      </div>
+      <ul className="flex flex-wrap gap-2">
+        {edges.map((edge) => {
+          const fromTask = taskByKey.get(edge.from);
+          const toTask = taskByKey.get(edge.to);
+          return (
+            <li
+              key={`${edge.from}->${edge.to}`}
+              data-dependency-edge={`${edge.from}->${edge.to}`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 px-2 py-1"
+            >
+              <button
+                type="button"
+                onClick={() => onSelectTask(edge.from)}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs font-mono-code font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] cursor-pointer"
+              >
+                <span>{edge.from}</span>
+                {fromTask && <TaskStatusIndicator task={fromTask} compact size={12} />}
+              </button>
+              <ConnectorArrow label={`Dependency connector from ${edge.from} to ${edge.to}`} />
+              <button
+                type="button"
+                onClick={() => onSelectTask(edge.to)}
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs font-mono-code font-medium text-[var(--text)] hover:bg-[var(--surface-muted)] cursor-pointer"
+              >
+                <span>{edge.to}</span>
+                {toTask && <TaskStatusIndicator task={toTask} compact size={12} />}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 export function DependencyGraph({
   goals,
   standaloneTasks,
@@ -107,7 +161,6 @@ export function DependencyGraph({
     }
   }
 
-  // Track which group each visible node belongs to so cross-goal / cross-section edges are rendered explicitly
   const nodeGroup = new Map<string, string>();
   const visibleTasks: TaskSummary[] = [];
   for (const { goal, children } of goals) {
@@ -123,21 +176,24 @@ export function DependencyGraph({
     visibleTasks.push(task);
   }
 
+  // Build exact pairwise dependency edges across all visible tasks (including layer-skipping & cross-goal edges)
   const allVisibleEdges: DependencyEdge[] = [];
   for (const task of visibleTasks) {
     for (const dep of task.dependsOn ?? []) {
       if (!nodeGroup.has(dep)) continue;
-      const fromGroup = nodeGroup.get(dep)!;
-      const toGroup = nodeGroup.get(task.key)!;
       allVisibleEdges.push({
         from: dep,
         to: task.key,
-        crossGroup: fromGroup !== toGroup,
+        fromGroup: nodeGroup.get(dep)!,
+        toGroup: nodeGroup.get(task.key)!,
       });
     }
   }
 
-  const crossGroupEdges = allVisibleEdges.filter((e) => e.crossGroup);
+  const standaloneEdges = allVisibleEdges.filter(
+    (e) => e.fromGroup === "standalone" && e.toGroup === "standalone",
+  );
+  const crossGroupEdges = allVisibleEdges.filter((e) => e.fromGroup !== e.toGroup);
 
   if (goals.length === 0 && standaloneTasks.length === 0) {
     return (
@@ -151,6 +207,10 @@ export function DependencyGraph({
     <div aria-label="Goal and dependency graph" className="space-y-5">
       {goals.map(({ goal, children }) => {
         const layers = groupIntoDependencyLayers(children);
+        const goalGroupKey = `goal:${goal.key}`;
+        const goalEdges = allVisibleEdges.filter(
+          (e) => e.fromGroup === goalGroupKey && e.toGroup === goalGroupKey,
+        );
         const goalBlockedBy = goal.dependsOn ?? [];
         const goalUnblocks = unblocksMap.get(goal.key) ?? [];
 
@@ -193,22 +253,17 @@ export function DependencyGraph({
               </div>
             </button>
 
-            {/* Layered Child Nodes Connected by Visual SVG Arrows */}
+            {/* Topological Child Layers + Exact Pairwise Dependency Connectors */}
             {layers.length > 0 && (
-              <div className="relative pl-5 overflow-x-auto">
+              <div className="relative pl-5 space-y-3">
                 <div
                   aria-hidden="true"
                   className="absolute bottom-3 left-2 top-0 w-px bg-[var(--border-strong)]"
                 />
-                <div className="flex items-stretch gap-2 min-w-max py-0.5">
-                  {layers.map((layer, layerIdx) => (
-                    <div key={layerIdx} className="flex items-center gap-2">
-                      {layerIdx > 0 && (
-                        <ConnectorArrow
-                          label={`Dependency connector from ${layers[layerIdx - 1]!.map((t) => t.key).join(", ")} to ${layer.map((t) => t.key).join(", ")}`}
-                        />
-                      )}
-                      <div className="flex flex-col gap-2 w-60">
+                <div className="overflow-x-auto">
+                  <div className="flex items-stretch gap-3 min-w-max py-0.5">
+                    {layers.map((layer, layerIdx) => (
+                      <div key={layerIdx} className="flex flex-col gap-2 w-60">
                         {layer.map((child) => (
                           <GraphTaskNode
                             key={child.key}
@@ -219,9 +274,16 @@ export function DependencyGraph({
                           />
                         ))}
                       </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
+
+                <PairwiseEdgeList
+                  edges={goalEdges}
+                  taskByKey={taskByKey}
+                  onSelectTask={onSelectTask}
+                  heading="Task dependencies"
+                />
               </div>
             )}
           </section>
@@ -231,78 +293,50 @@ export function DependencyGraph({
       {standaloneTasks.length > 0 && (
         <section
           aria-label="Standalone tasks graph"
-          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2.5"
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3"
         >
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
             Standalone tasks ({standaloneTasks.length})
           </div>
           <div className="overflow-x-auto">
-            <div className="flex items-stretch gap-2 min-w-max py-0.5">
-              {groupIntoDependencyLayers(standaloneTasks).map((layer, layerIdx, allLayers) => (
-                <div key={layerIdx} className="flex items-center gap-2">
-                  {layerIdx > 0 && (
-                    <ConnectorArrow
-                      label={`Dependency connector from ${allLayers[layerIdx - 1]!.map((t) => t.key).join(", ")} to ${layer.map((t) => t.key).join(", ")}`}
+            <div className="flex items-stretch gap-3 min-w-max py-0.5">
+              {groupIntoDependencyLayers(standaloneTasks).map((layer, layerIdx) => (
+                <div key={layerIdx} className="flex flex-col gap-2 w-60">
+                  {layer.map((task) => (
+                    <GraphTaskNode
+                      key={task.key}
+                      task={task}
+                      projectName={projectMap.get(task.projectId)}
+                      blockedBy={task.dependsOn ?? []}
+                      unblocks={unblocksMap.get(task.key) ?? []}
+                      onSelect={onSelectTask}
                     />
-                  )}
-                  <div className="flex flex-col gap-2 w-60">
-                    {layer.map((task) => (
-                      <GraphTaskNode
-                        key={task.key}
-                        task={task}
-                        projectName={projectMap.get(task.projectId)}
-                        blockedBy={task.dependsOn ?? []}
-                        unblocks={unblocksMap.get(task.key) ?? []}
-                        onSelect={onSelectTask}
-                      />
-                    ))}
-                  </div>
+                  ))}
                 </div>
               ))}
             </div>
           </div>
+
+          <PairwiseEdgeList
+            edges={standaloneEdges}
+            taskByKey={taskByKey}
+            onSelectTask={onSelectTask}
+            heading="Standalone dependencies"
+          />
         </section>
       )}
 
       {crossGroupEdges.length > 0 && (
         <section
           aria-label="Cross-goal dependencies"
-          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2.5"
+          className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
         >
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-subtle)]">
-            Cross-goal &amp; cross-group dependencies ({crossGroupEdges.length})
-          </div>
-          <ul className="space-y-2">
-            {crossGroupEdges.map((edge) => {
-              const fromTask = taskByKey.get(edge.from);
-              const toTask = taskByKey.get(edge.to);
-              return (
-                <li
-                  key={`${edge.from}->${edge.to}`}
-                  data-dependency-edge={`${edge.from}->${edge.to}`}
-                  className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 p-2"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelectTask(edge.from)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-mono-code font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
-                  >
-                    <span>{edge.from}</span>
-                    {fromTask && <TaskStatusIndicator task={fromTask} compact size={12} />}
-                  </button>
-                  <ConnectorArrow label={`Dependency connector from ${edge.from} to ${edge.to}`} />
-                  <button
-                    type="button"
-                    onClick={() => onSelectTask(edge.to)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-mono-code font-medium text-[var(--text)] hover:border-[var(--accent)] cursor-pointer"
-                  >
-                    <span>{edge.to}</span>
-                    {toTask && <TaskStatusIndicator task={toTask} compact size={12} />}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          <PairwiseEdgeList
+            edges={crossGroupEdges}
+            taskByKey={taskByKey}
+            onSelectTask={onSelectTask}
+            heading="Cross-goal & cross-group dependencies"
+          />
         </section>
       )}
     </div>

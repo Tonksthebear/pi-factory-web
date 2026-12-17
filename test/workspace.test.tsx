@@ -203,7 +203,11 @@ describe("pi-factory workspace UI", () => {
     expect(within(graph).getByText("unblocks ACME-13")).toBeInTheDocument();
 
     // Clicking a node in the graph opens its Task Dashboard
-    fireEvent.click(within(graph).getByRole("button", { name: /^ACME-12\b/ }));
+    fireEvent.click(
+      within(graph).getByRole("button", {
+        name: /ACME-12.*Add exponential backoff worker/i,
+      }),
+    );
     expect(await screen.findByRole("article", { name: "Task ACME-12" })).toBeInTheDocument();
   });
 

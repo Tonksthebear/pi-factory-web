@@ -218,6 +218,7 @@ export interface ThreadConsoleProps {
   source?: DataSource;
   showBackButton?: boolean;
   zoomed?: boolean;
+  focusRequestKey?: number;
   onToggleZoom?: () => void;
   onClose?: () => void;
   onOpenTask: (taskKey: string) => void;
@@ -429,6 +430,7 @@ export function ThreadConsole({
   source,
   showBackButton = false,
   zoomed: controlledZoomed,
+  focusRequestKey = 0,
   onToggleZoom,
   onClose,
   onOpenTask,
@@ -472,6 +474,7 @@ export function ThreadConsole({
   const [swapReason, setSwapReason] = useState("Operator requested model swap");
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const consoleRef = useRef<HTMLElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevCommittedCountRef = useRef(0);
   const autoFollowRef = useRef(autoFollow);
@@ -708,6 +711,17 @@ export function ThreadConsole({
   }, [draft, threadId]);
 
   const effectiveStatus: ThreadStatus = transcript?.status ?? thread?.status ?? "idle";
+  const canSend = Boolean(thread && isAgentInteractive(effectiveStatus));
+
+  // Move keyboard focus into the console when a thread is explicitly opened (desktop & mobile)
+  useEffect(() => {
+    if (focusRequestKey <= 0 || !threadId) return;
+    if (canSend && textareaRef.current) {
+      textareaRef.current.focus();
+    } else if (consoleRef.current) {
+      consoleRef.current.focus();
+    }
+  }, [focusRequestKey, threadId, canSend]);
   const effectiveModel =
     transcript?.model && transcript.model !== "unknown"
       ? transcript.model
@@ -826,8 +840,6 @@ export function ThreadConsole({
     },
     [draftKey],
   );
-
-  const canSend = Boolean(thread && isAgentInteractive(thread.status));
 
   const sendCurrentDraft = useCallback(async () => {
     if (!thread || !draftKey || !canSend) return;
@@ -1029,10 +1041,12 @@ export function ThreadConsole({
 
   return (
     <aside
+      ref={consoleRef}
+      tabIndex={-1}
       aria-label={`Thread ${thread.title}`}
       data-zoomed={zoomed ? "true" : "false"}
       className={cn(
-        "flex h-full flex-col bg-[var(--surface)] text-[var(--text)]",
+        "flex h-full flex-col bg-[var(--surface)] text-[var(--text)] focus:outline-none",
         zoomed && "fixed inset-0 z-40 shadow-[var(--shadow-lg)]",
       )}
     >

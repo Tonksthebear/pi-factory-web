@@ -1,6 +1,5 @@
 import {
   IconArrowLeft,
-  IconArrowRight,
   IconCheck,
   IconChevronRight,
   IconCircleDashed,
@@ -24,13 +23,13 @@ import {
   type CheckOutcome,
   type CriterionStatus,
   type ProjectSummary,
-  type TaskDetail,
   type TaskPhase,
   type TaskSummary,
   type ThreadSummary,
 } from "../api";
 import { formatDurationMs, formatShortTime, formatTokens } from "../lib/format";
 import { cn } from "../lib/utils";
+import { PipelineStepper } from "./PipelineStepper";
 import {
   AgentStatusIndicator,
   isAgentInteractive,
@@ -39,6 +38,8 @@ import {
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 import { TabsList, TabsPanel, TabsRoot, TabsTab } from "./ui/Tabs";
+
+export { computePipelineSteps, type PipelineStep, type StepStatus } from "./PipelineStepper";
 
 export interface TaskDashboardProps {
   taskKey: string;
@@ -57,133 +58,6 @@ export interface TaskDashboardProps {
 }
 
 type DashboardSubTab = "overview" | "checks" | "related" | "activity";
-
-export type StepStatus = "passed" | "active" | "failed" | "upcoming";
-
-export interface PipelineStep {
-  id: string;
-  label: string;
-  status: StepStatus;
-}
-
-export function computePipelineSteps(detail: TaskDetail): PipelineStep[] {
-  const raw = (detail.rawPhase ?? "").trim().toLowerCase();
-  const stageLower = (detail.stage ?? "").trim().toLowerCase();
-  const sortedRuns = [...detail.gateRuns].sort((a, b) => b.round - a.round);
-  const latestRun = sortedRuns[0];
-
-  const hasChecks = (latestRun?.checks.length ?? 0) > 0;
-  const hasReviews = (latestRun?.reviews.length ?? 0) > 0;
-  const checksPassed = hasChecks && latestRun!.checks.every((c) => c.outcome === "passed");
-  const checksFailed = hasChecks && latestRun!.checks.some((c) => c.outcome === "failed");
-  const reviewApproved = hasReviews && latestRun!.reviews.every((r) => r.outcome === "approved");
-  const reviewFailed = hasReviews && latestRun!.reviews.some((r) => r.outcome === "changes_requested");
-
-  const makeSteps = (
-    shaping: StepStatus,
-    build: StepStatus,
-    checks: StepStatus,
-    review: StepStatus,
-    merge: StepStatus,
-  ): PipelineStep[] => [
-    { id: "shaping", label: "Shaping", status: shaping },
-    { id: "build", label: "Build", status: build },
-    { id: "checks", label: "Checks", status: checks },
-    { id: "review", label: "Review", status: review },
-    { id: "merge", label: "Merge", status: merge },
-  ];
-
-  if (detail.phase === "done") {
-    return makeSteps("passed", "passed", "passed", "passed", "passed");
-  }
-
-  if (detail.phase === "cancelled") {
-    if (!latestRun) {
-      return makeSteps("upcoming", "upcoming", "upcoming", "upcoming", "upcoming");
-    }
-    const checkStatus: StepStatus = hasChecks
-      ? checksFailed
-        ? "failed"
-        : checksPassed
-          ? "passed"
-          : "upcoming"
-      : hasReviews
-        ? "passed"
-        : "upcoming";
-    const reviewStatus: StepStatus = hasReviews
-      ? reviewFailed
-        ? "failed"
-        : reviewApproved
-          ? "passed"
-          : "upcoming"
-      : "upcoming";
-    return makeSteps("passed", "passed", checkStatus, reviewStatus, "upcoming");
-  }
-
-  // Shaping or drafting phase (independent of open human cards)
-  if (
-    raw === "shaping" ||
-    raw === "drafting" ||
-    (detail.phase === "queued" && (stageLower.includes("shap") || stageLower === "draft"))
-  ) {
-    return makeSteps("active", "upcoming", "upcoming", "upcoming", "upcoming");
-  }
-
-  // Queued waiting to start build
-  if (detail.phase === "queued") {
-    return makeSteps("passed", "upcoming", "upcoming", "upcoming", "upcoming");
-  }
-
-  // Merging phase
-  if (
-    raw === "merging" ||
-    ((detail.phase === "running" || detail.phase === "active") && stageLower.includes("merg"))
-  ) {
-    return makeSteps("passed", "passed", "passed", "passed", "active");
-  }
-
-  // Gating / review phase
-  const isGating =
-    raw === "gating" ||
-    detail.phase === "review" ||
-    ((detail.phase === "running" || detail.phase === "active") &&
-      raw !== "building" &&
-      raw !== "working" &&
-      raw !== "acting" &&
-      (stageLower.includes("verif") || stageLower.includes("review") || stageLower.includes("gate")));
-
-  if (isGating) {
-    let checkStatus: StepStatus;
-    if (hasChecks) {
-      checkStatus = checksFailed ? "failed" : checksPassed ? "passed" : "active";
-    } else if (hasReviews) {
-      // Review-only gate: checks stage is not blocking/active
-      checkStatus = "passed";
-    } else {
-      checkStatus = "active";
-    }
-
-    let reviewStatus: StepStatus;
-    if (hasReviews) {
-      if (reviewFailed) {
-        reviewStatus = "failed";
-      } else if (reviewApproved) {
-        reviewStatus = "passed";
-      } else if (checkStatus === "passed") {
-        reviewStatus = "active";
-      } else {
-        reviewStatus = "upcoming";
-      }
-    } else {
-      reviewStatus = checkStatus === "passed" ? "active" : "upcoming";
-    }
-
-    return makeSteps("passed", "passed", checkStatus, reviewStatus, "upcoming");
-  }
-
-  // Building / working / active / paused mid-build
-  return makeSteps("passed", "active", "upcoming", "upcoming", "upcoming");
-}
 
 function normalizeRoleLabel(role: string): string {
   const lower = role.trim().toLowerCase();
@@ -247,9 +121,11 @@ export function TaskDashboard({
     for (const thread of detail.threads) {
       const live = liveById.get(thread.id);
       if (live) {
-        // Merge live WebSocket updates from bootstrap cache into detail thread entries
+        // Merge live WebSocket updates from bootstrap cache while preserving task binding
         byId.set(thread.id, {
           ...thread,
+          taskKey: live.taskKey ?? thread.taskKey ?? detail.key,
+          role: live.role || thread.role,
           status: live.status,
           model: live.model || thread.model,
           inputTokens: live.inputTokens || thread.inputTokens,
@@ -259,7 +135,10 @@ export function TaskDashboard({
           lastMessagePreview: live.lastMessagePreview ?? thread.lastMessagePreview,
         });
       } else {
-        byId.set(thread.id, thread);
+        byId.set(thread.id, {
+          ...thread,
+          taskKey: thread.taskKey ?? detail.key,
+        });
       }
     }
     for (const thread of allThreads) {
@@ -284,6 +163,7 @@ export function TaskDashboard({
       title: string;
       task?: TaskSummary;
       phase?: TaskPhase;
+      rawPhase?: string;
     };
     if (!detail) {
       return {
@@ -311,6 +191,7 @@ export function TaskDashboard({
         title: target?.title ?? dep.title,
         task: target,
         phase: target?.phase ?? dep.phase,
+        rawPhase: target?.rawPhase ?? dep.rawPhase,
       };
       if (dep.relation === "blocked_by") {
         blockedByMap.set(dep.key, entry);
@@ -385,7 +266,6 @@ export function TaskDashboard({
     );
   }
 
-  const pipelineSteps = computePipelineSteps(detail);
   const relatedCount =
     (relatedMap.parent ? 1 : 0) +
     relatedMap.children.length +
@@ -473,35 +353,7 @@ export function TaskDashboard({
         </div>
 
         {/* Pipeline Stage Stepper */}
-        <ol
-          aria-label="Pipeline stages"
-          className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border)] pt-3"
-        >
-          {pipelineSteps.map((step, idx) => (
-            <li key={step.id} className="flex items-center gap-1.5">
-              <span
-                data-stage-status={step.status}
-                className={cn(
-                  "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
-                  step.status === "passed" && "bg-[var(--success-soft)] text-[var(--success)]",
-                  step.status === "active" && "bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent)]/40",
-                  step.status === "failed" && "bg-[var(--danger-soft)] text-[var(--danger)]",
-                  step.status === "upcoming" && "bg-[var(--surface-muted)] text-[var(--text-subtle)]",
-                )}
-              >
-                {step.status === "passed" && <IconCheck size={11} aria-hidden="true" />}
-                {step.status === "failed" && <IconX size={11} aria-hidden="true" />}
-                {step.status === "active" && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-current pfw-anim-pulse" aria-hidden="true" />
-                )}
-                <span>{step.label}</span>
-              </span>
-              {idx < pipelineSteps.length - 1 && (
-                <IconArrowRight size={11} className="text-[var(--text-subtle)] opacity-60" aria-hidden="true" />
-              )}
-            </li>
-          ))}
-        </ol>
+        <PipelineStepper detail={detail} />
       </header>
 
       {/* Top Agents Strip — immediately visible, never buried */}
@@ -912,6 +764,7 @@ export function TaskDashboard({
                         title={dep.title}
                         task={dep.task}
                         phase={dep.phase}
+                        rawPhase={dep.rawPhase}
                         onSelect={onSelectTask}
                       />
                     ))
@@ -951,6 +804,7 @@ export function TaskDashboard({
                         title={dep.title}
                         task={dep.task}
                         phase={dep.phase}
+                        rawPhase={dep.rawPhase}
                         onSelect={onSelectTask}
                       />
                     ))
@@ -1034,12 +888,14 @@ function RelatedNodeCard({
   title,
   task,
   phase,
+  rawPhase,
   onSelect,
 }: {
   taskKey: string;
   title: string;
   task?: TaskSummary;
   phase?: TaskPhase;
+  rawPhase?: string;
   onSelect: (taskKey: string) => void;
 }) {
   return (
@@ -1053,7 +909,7 @@ function RelatedNodeCard({
         {task ? (
           <TaskStatusIndicator task={task} />
         ) : phase ? (
-          <TaskStatusIndicator task={{ phase, paused: false }} />
+          <TaskStatusIndicator task={{ phase, rawPhase, paused: false }} />
         ) : (
           <TaskStatusIndicator state="unknown" />
         )}

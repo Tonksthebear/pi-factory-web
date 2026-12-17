@@ -729,6 +729,7 @@ function adaptDependenciesFromJson(dependsOnJson: unknown): TaskDependency[] {
           key,
           title: asString(rec.title, key),
           phase: rec.phase !== undefined ? normalizePhase(rec.phase) : undefined,
+          rawPhase: asOptionalString(rec.phase),
           relation: rec.relation === "blocks" ? "blocks" : "blocked_by",
         };
       }

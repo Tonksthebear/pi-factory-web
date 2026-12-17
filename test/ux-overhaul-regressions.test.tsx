@@ -9,8 +9,9 @@ import {
 } from "../src/api";
 import { App } from "../src/App";
 import { DependencyGraph } from "../src/components/DependencyGraph";
+import { computePipelineSteps } from "../src/components/PipelineStepper";
 import { Sidebar } from "../src/components/Sidebar";
-import { computePipelineSteps } from "../src/components/TaskDashboard";
+import { resolveTaskVisualState } from "../src/components/StatusIndicator";
 
 function setViewportDesktop(isDesktop: boolean) {
   Object.defineProperty(window, "matchMedia", {
@@ -448,5 +449,307 @@ describe("PFW-3 reviewer regression checks", () => {
     expect(
       within(crossSection).getByLabelText("Dependency connector from T-1 to T-2"),
     ).toBeInTheDocument();
+  });
+
+  it("draws exact pairwise edges without connecting independent same-layer tasks and preserves layer-skipping edges", () => {
+    const goal: TaskSummary = {
+      key: "G-10",
+      projectId: "p1",
+      title: "Goal with independent and skip-layer tasks",
+      kind: "goal",
+      phase: "active",
+      paused: false,
+      openCardCount: 0,
+      createdAt: "2026-12-17T10:00:00.000Z",
+      updatedAt: "2026-12-17T10:00:00.000Z",
+    };
+    const taskA: TaskSummary = {
+      key: "A-1",
+      projectId: "p1",
+      title: "Root task A",
+      kind: "task",
+      phase: "done",
+      paused: false,
+      parentKey: "G-10",
+      openCardCount: 0,
+      createdAt: "2026-12-17T10:00:00.000Z",
+      updatedAt: "2026-12-17T10:00:00.000Z",
+    };
+    const taskC: TaskSummary = {
+      key: "C-1",
+      projectId: "p1",
+      title: "Independent task C in same layer as A",
+      kind: "task",
+      phase: "running",
+      paused: false,
+      parentKey: "G-10",
+      openCardCount: 0,
+      createdAt: "2026-12-17T10:00:00.000Z",
+      updatedAt: "2026-12-17T10:00:00.000Z",
+    };
+    const taskB: TaskSummary = {
+      key: "B-1",
+      projectId: "p1",
+      title: "Task B depends only on A",
+      kind: "task",
+      phase: "running",
+      paused: false,
+      parentKey: "G-10",
+      dependsOn: ["A-1"],
+      openCardCount: 0,
+      createdAt: "2026-12-17T10:00:00.000Z",
+      updatedAt: "2026-12-17T10:00:00.000Z",
+    };
+    const taskD: TaskSummary = {
+      key: "D-1",
+      projectId: "p1",
+      title: "Task D depends on B and skips a layer to depend on A",
+      kind: "task",
+      phase: "queued",
+      paused: false,
+      parentKey: "G-10",
+      dependsOn: ["B-1", "A-1"],
+      openCardCount: 0,
+      createdAt: "2026-12-17T10:00:00.000Z",
+      updatedAt: "2026-12-17T10:00:00.000Z",
+    };
+
+    const { container } = render(
+      <DependencyGraph
+        goals={[{ goal, children: [taskA, taskC, taskB, taskD] }]}
+        standaloneTasks={[]}
+        allTasks={[goal, taskA, taskC, taskB, taskD]}
+        projectMap={new Map([["p1", "proj"]])}
+        onSelectTask={() => undefined}
+      />,
+    );
+
+    const edges = Array.from(container.querySelectorAll("[data-dependency-edge]")).map((el) =>
+      el.getAttribute("data-dependency-edge"),
+    );
+    expect(edges).toContain("A-1->B-1");
+    expect(edges).toContain("B-1->D-1");
+    expect(edges).toContain("A-1->D-1");
+    // Independent task C must never have an arrow pointing from it
+    expect(edges.some((e) => e?.includes("C-1"))).toBe(false);
+  });
+
+  it("selects gate runs by stage and recency, marks skipped checks passed, and shares acting+Merge interpretation", () => {
+    // Earlier round-2 checks run + newer round-1 review failure must not hide the review failure
+    const multiStage = computePipelineSteps(
+      makeDetail({
+        phase: "running",
+        rawPhase: "gating",
+        gateRuns: [
+          {
+            round: 2,
+            stage: "checks",
+            status: "passed",
+            startedAt: "2026-12-17T18:00:00.000Z",
+            finishedAt: "2026-12-17T18:02:00.000Z",
+            checks: [
+              { id: "c1", name: "Unit tests", command: "npm test", outcome: "passed" },
+              { id: "c2", name: "Optional lint", command: "npm run lint", outcome: "skipped" },
+            ],
+            reviews: [],
+          },
+          {
+            round: 1,
+            stage: "review",
+            status: "failed",
+            startedAt: "2026-12-17T18:05:00.000Z",
+            finishedAt: "2026-12-17T18:10:00.000Z",
+            checks: [],
+            reviews: [
+              {
+                id: "r1",
+                reviewer: "Reviewer",
+                outcome: "changes_requested",
+                summary: "Needs fix",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(multiStage.map((s) => s.status)).toEqual([
+      "passed",
+      "passed",
+      "passed",
+      "failed",
+      "upcoming",
+    ]);
+
+    // rawPhase "acting" + stage "Merge" must agree between badge and stepper (both Building, not Merge)
+    const actingMergeTask = makeDetail({
+      phase: "running",
+      rawPhase: "acting",
+      stage: "Merge",
+    });
+    expect(resolveTaskVisualState(actingMergeTask)).toBe("building");
+    expect(computePipelineSteps(actingMergeTask).map((s) => s.status)).toEqual([
+      "passed",
+      "active",
+      "upcoming",
+      "upcoming",
+      "upcoming",
+    ]);
+  });
+
+  it("preserves taskKey binding when bootstrap lacks it, focuses console on desktop and mobile, disables Send when transcript retires, and preserves dependency rawPhase", async () => {
+    const buildFetchMock = (transcriptStatus: "running" | "completed"): typeof fetch => async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/bootstrap")) {
+        return new Response(
+          JSON.stringify({
+            version: "2.0.0",
+            projects: [{ id: "proj-acme", name: "acme-api", key_prefix: "ACME" }],
+            tasks: [
+              {
+                key: "ACME-30",
+                project_id: "proj-acme",
+                title: "Orchestrator routing & focus task",
+                phase: "building",
+                paused: false,
+                orchestrator_thread_id: "thr-orch-30",
+                created_at: 1765983600000,
+                updated_at: 1765994400000,
+              },
+            ],
+            openCards: [],
+            delegateNotes: [],
+            threads: [
+              {
+                // Bootstrap omits task_key for thr-orch-30
+                threadId: "thr-orch-30",
+                project_id: "proj-acme",
+                targetLabel: "ACME-30 Orchestrator",
+                role: "orchestrator",
+                model: "claude-sonnet-4",
+                state: "running",
+                tokens: 1200,
+              },
+            ],
+            pipelines: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/tasks/ACME-30")) {
+        return new Response(
+          JSON.stringify({
+            task: {
+              key: "ACME-30",
+              project_id: "proj-acme",
+              title: "Orchestrator routing & focus task",
+              phase: "building",
+              paused: false,
+              orchestrator_thread_id: "thr-orch-30",
+              brief: "Verify task binding, focus, and merging dependency phase.",
+              depends_on_json: JSON.stringify([
+                { key: "ACME-29", title: "Merging upstream dep", phase: "merging" },
+              ]),
+              created_at: 1765983600000,
+              updated_at: 1765994400000,
+            },
+            runs: [],
+            cards: [],
+            threads: [
+              {
+                thread_id: "thr-orch-30",
+                kind: "orchestrator",
+                status: { state: "running", model: "claude-sonnet-4" },
+                usage: { input: 600, output: 600, total: 1200 },
+              },
+            ],
+            children: [],
+            recentEvents: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/threads/thr-orch-30/transcript")) {
+        return new Response(
+          JSON.stringify({
+            threadId: "thr-orch-30",
+            targetLabel: "ACME-30 Orchestrator",
+            role: "orchestrator",
+            model: "claude-sonnet-4",
+            live: { state: transcriptStatus },
+            messages: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response("Not found", { status: 404 });
+    };
+
+    // Desktop: opening Orchestrator pill focuses textarea, preserves taskKey -> routes as "message", and shows Merging dep
+    setViewportDesktop(true);
+    const desktopClient = new FactoryClient({
+      baseUrl: "http://127.0.0.1:4310",
+      demo: false,
+      allowDemoFallback: false,
+      fetchImpl: buildFetchMock("running"),
+    });
+    const { unmount } = render(
+      <App
+        client={desktopClient}
+        queryClient={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "Nothing needs you" });
+    const sidebar = screen.getByRole("complementary", { name: "Projects and goals" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /ACME-30/ }));
+
+    const dashboard = await screen.findByRole("article", { name: "Task ACME-30" });
+    const agentsBar = within(dashboard).getByRole("region", { name: "Task agents" });
+    fireEvent.click(within(agentsBar).getByRole("button", { name: /Orchestrator/ }));
+
+    const composer = await screen.findByLabelText("Send message to thread");
+    expect(document.activeElement).toBe(composer);
+    expect(screen.getByTestId("composer-route-badge")).toHaveTextContent("message");
+
+    // Related Tasks preserves dependency rawPhase "merging" -> shows "Merging" (not "Building")
+    fireEvent.click(within(dashboard).getByRole("tab", { name: /Related Tasks/ }));
+    const relatedGraph = within(dashboard).getByLabelText("Related tasks graph");
+    const acme29Btn = within(relatedGraph).getByRole("button", { name: /ACME-29/ });
+    expect(within(acme29Btn).getByText("Merging")).toBeInTheDocument();
+    unmount();
+
+    // Mobile + transcript retired after open: console focuses container and disables Send based on transcript status
+    setViewportDesktop(false);
+    const retiredClient = new FactoryClient({
+      baseUrl: "http://127.0.0.1:4310",
+      demo: false,
+      allowDemoFallback: false,
+      fetchImpl: buildFetchMock("completed"),
+    });
+    render(
+      <App
+        client={retiredClient}
+        queryClient={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "Nothing needs you" });
+    const nav = screen.getByRole("navigation", { name: "Mobile navigation" });
+    fireEvent.click(within(nav).getByRole("button", { name: /Work/ }));
+    fireEvent.click(screen.getByRole("button", { name: /ACME-30/ }));
+
+    const mobileDashboard = await screen.findByRole("article", { name: "Task ACME-30" });
+    const mobileAgents = within(mobileDashboard).getByRole("region", { name: "Task agents" });
+    fireEvent.click(within(mobileAgents).getByRole("button", { name: /Orchestrator/ }));
+
+    const mobileConsole = await screen.findByRole("complementary", {
+      name: "Thread ACME-30 Orchestrator",
+    });
+    expect(await within(mobileConsole).findByText(/Transcript is read-only/i)).toBeInTheDocument();
+    expect(within(mobileConsole).queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(mobileConsole.contains(document.activeElement)).toBe(true);
   });
 });
