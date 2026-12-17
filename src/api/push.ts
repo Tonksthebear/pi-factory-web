@@ -8,6 +8,7 @@ export const PENDING_UNSUBSCRIBE_ENDPOINTS_KEY = "pi-factory-push-pending-unsubs
 export const BROWSER_CLEANUP_NEEDED_KEY = "pi-factory-push-browser-cleanup-needed";
 export const FACTORY_NAVIGATE_EVENT = "factory:navigate";
 const SERVICE_WORKER_PATH = "/sw.js";
+const PUSH_LIFECYCLE_LOCK_NAME = "pi-factory-push-lifecycle";
 
 export interface VapidKeyResponse {
   publicKey: string;
@@ -69,6 +70,40 @@ export interface PushApiOptions {
   shouldDisplay?: () => boolean;
   location?: Pick<Location, "protocol" | "hostname">;
   resolveCard?: (event: WsEventFrame["event"]) => Promise<CardItem | null>;
+}
+
+let localLifecycleQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes push Enable and Disable operations across tabs via Web Locks
+ * (with an in-process promise queue fallback when navigator.locks is absent)
+ * so concurrent POST and DELETE calls for the same endpoint cannot interleave.
+ */
+async function withPushLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+  const locks =
+    typeof navigator !== "undefined"
+      ? (navigator as Navigator & {
+          locks?: {
+            request: <R>(name: string, callback: () => Promise<R>) => Promise<R>;
+          };
+        }).locks
+      : undefined;
+
+  if (locks && typeof locks.request === "function") {
+    return locks.request(PUSH_LIFECYCLE_LOCK_NAME, fn);
+  }
+
+  const prev = localLifecycleQueue;
+  let release!: () => void;
+  localLifecycleQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
@@ -269,43 +304,41 @@ function writeStorage(key: string, value: string | null): void {
   }
 }
 
+function normalizeEndpoints(items: unknown): string[] {
+  if (!Array.isArray(items)) return [];
+  return Array.from(
+    new Set(items.filter((item): item is string => typeof item === "string" && item.length > 0)),
+  );
+}
+
 function readPendingUnsubscribeEndpoints(): string[] {
   const raw = readStorage(PENDING_UNSUBSCRIBE_ENDPOINTS_KEY);
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed)) {
-      return Array.from(
-        new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0)),
-      );
-    }
+    return normalizeEndpoints(JSON.parse(raw));
   } catch {
-    // Ignore malformed storage values
+    return [];
   }
-  return [];
 }
 
 function writePendingUnsubscribeEndpoints(endpoints: string[]): void {
-  const unique = Array.from(new Set(endpoints.filter(Boolean)));
+  const normalized = normalizeEndpoints(endpoints);
   writeStorage(
     PENDING_UNSUBSCRIBE_ENDPOINTS_KEY,
-    unique.length > 0 ? JSON.stringify(unique) : null,
+    normalized.length > 0 ? JSON.stringify(normalized) : null,
   );
 }
 
 function addPendingUnsubscribeEndpoint(endpoint: string): void {
   if (!endpoint) return;
-  const current = readPendingUnsubscribeEndpoints();
-  if (!current.includes(endpoint)) {
-    writePendingUnsubscribeEndpoints([...current, endpoint]);
-  }
+  writePendingUnsubscribeEndpoints([...readPendingUnsubscribeEndpoints(), endpoint]);
 }
 
 function removePendingUnsubscribeEndpoint(endpoint: string): void {
   if (!endpoint) return;
-  const current = readPendingUnsubscribeEndpoints();
-  const next = current.filter((item) => item !== endpoint);
-  writePendingUnsubscribeEndpoints(next);
+  writePendingUnsubscribeEndpoints(
+    readPendingUnsubscribeEndpoints().filter((item) => item !== endpoint),
+  );
 }
 
 function readLocalPreference(): boolean {
@@ -389,7 +422,6 @@ async function flushPendingUnsubscribeEndpoints(
       await unsubscribePushOnServer(endpoint, options);
       removePendingUnsubscribeEndpoint(endpoint);
     } catch (err) {
-      addPendingUnsubscribeEndpoint(endpoint);
       if (firstError === null) {
         firstError = err;
       }
@@ -409,13 +441,17 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
   }
 }
 
-export async function getExistingServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
+async function lookupServiceWorkerRegistrationStrict(): Promise<ServiceWorkerRegistration | null> {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
     return null;
   }
+  const existing = await navigator.serviceWorker.getRegistration(SERVICE_WORKER_PATH);
+  return existing ?? (await navigator.serviceWorker.getRegistration()) ?? null;
+}
+
+export async function getExistingServiceWorkerRegistration(): Promise<ServiceWorkerRegistration | null> {
   try {
-    const existing = await navigator.serviceWorker.getRegistration(SERVICE_WORKER_PATH);
-    return existing ?? (await navigator.serviceWorker.getRegistration()) ?? null;
+    return await lookupServiceWorkerRegistrationStrict();
   } catch {
     return null;
   }
@@ -504,20 +540,11 @@ export async function getNotificationStatus(
       ((typeof window !== "undefined" && "PushManager" in window) || registration?.pushManager),
   );
 
-  if (permission === "denied") {
-    return {
-      mode: "blocked",
-      permission,
-      isIosNonStandalone: iosNonStandalone,
-      pushSupported,
-      localSupported,
-    };
-  }
-
   const browserCleanupNeeded = readStorage(BROWSER_CLEANUP_NEEDED_KEY) === "true";
   const pendingEndpoints = readPendingUnsubscribeEndpoints();
 
-  if (browserCleanupNeeded) {
+  // Keep daemon/browser cleanup actionable even if browser permission was revoked.
+  if (browserCleanupNeeded || (permission === "denied" && pendingEndpoints.length > 0)) {
     return {
       mode: "cleanup-needed",
       permission,
@@ -525,6 +552,16 @@ export async function getNotificationStatus(
       pushSupported,
       localSupported,
       endpoint: pendingEndpoints[0],
+    };
+  }
+
+  if (permission === "denied") {
+    return {
+      mode: "blocked",
+      permission,
+      isIosNonStandalone: iosNonStandalone,
+      pushSupported,
+      localSupported,
     };
   }
 
@@ -585,200 +622,200 @@ function isCertainClientRejection(err: unknown): boolean {
 export async function enableNotifications(
   options: PushApiOptions = {},
 ): Promise<NotificationStatus> {
-  const iosNonStandalone = isIosNonStandalone();
-  const canFallbackLocal = isLoopbackHttpOrigin(options.location);
-
   if (typeof Notification === "undefined") {
     throw new Error("Notifications are not supported in this browser");
   }
 
-  let permission = Notification.permission;
-  if (permission === "default") {
-    permission = await Notification.requestPermission();
+  // Request permission before acquiring the cross-tab lock so a user prompt
+  // does not stall another tab indefinitely; re-check permission inside the lock.
+  if (Notification.permission === "default") {
+    await Notification.requestPermission();
   }
 
-  if (permission === "denied") {
-    writeLocalPreference(false);
-    return {
-      mode: "blocked",
-      permission,
-      isIosNonStandalone: iosNonStandalone,
-      pushSupported: false,
-      localSupported: true,
-    };
-  }
+  return withPushLifecycleLock(async () => {
+    const iosNonStandalone = isIosNonStandalone();
+    const canFallbackLocal = isLoopbackHttpOrigin(options.location);
+    const permission = Notification.permission;
 
-  if (permission !== "granted") {
-    writeLocalPreference(false);
-    return {
-      mode: "off",
-      permission,
-      isIosNonStandalone: iosNonStandalone,
-      pushSupported: false,
-      localSupported: true,
-    };
-  }
-
-  const registration =
-    options.registration !== undefined ? options.registration : await registerServiceWorker();
-  const activeRegistration = await waitForRegistrationActive(registration);
-
-  let webPushError: unknown = null;
-
-  if (!iosNonStandalone && activeRegistration?.pushManager) {
-    let createdSubscription: PushSubscription | null = null;
-    let postedToServer = false;
-    try {
-      const vapid = await fetchVapidPublicKey(options);
-      if (!vapid.publicKey) {
-        throw new Error("Server did not return a VAPID public key");
-      }
-      let subscription = await activeRegistration.pushManager.getSubscription();
-      if (!subscription) {
-        subscription = await activeRegistration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapid.publicKey),
-        });
-        createdSubscription = subscription;
-      }
-      const payload = serializePushSubscription(subscription, options.label);
-      postedToServer = true;
-      await subscribePushOnServer(payload, options);
-      writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, subscription.endpoint);
-      writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
-      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, null);
-      removePendingUnsubscribeEndpoint(subscription.endpoint);
-      // Best-effort cleanup of any previously unresolved endpoints; failures stay queued.
-      await flushPendingUnsubscribeEndpoints(options, subscription.endpoint);
+    if (permission === "denied") {
       writeLocalPreference(false);
-      return {
-        mode: "web-push",
-        permission,
-        isIosNonStandalone: iosNonStandalone,
-        pushSupported: true,
-        localSupported: true,
-        endpoint: subscription.endpoint,
-      };
-    } catch (err) {
-      webPushError = err;
-      if (createdSubscription) {
-        if (postedToServer && !isCertainClientRejection(err)) {
+      return getNotificationStatus(options);
+    }
+
+    if (permission !== "granted") {
+      writeLocalPreference(false);
+      return getNotificationStatus(options);
+    }
+
+    const registration =
+      options.registration !== undefined ? options.registration : await registerServiceWorker();
+    const activeRegistration = await waitForRegistrationActive(registration);
+
+    let webPushError: unknown = null;
+
+    if (!iosNonStandalone && activeRegistration?.pushManager) {
+      let createdSubscription: PushSubscription | null = null;
+      let postedToServer = false;
+      try {
+        const vapid = await fetchVapidPublicKey(options);
+        if (!vapid.publicKey) {
+          throw new Error("Server did not return a VAPID public key");
+        }
+        let subscription = await activeRegistration.pushManager.getSubscription();
+        if (!subscription) {
+          subscription = await activeRegistration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(vapid.publicKey),
+          });
+          createdSubscription = subscription;
+        }
+        const payload = serializePushSubscription(subscription, options.label);
+        postedToServer = true;
+        await subscribePushOnServer(payload, options);
+        writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, subscription.endpoint);
+        writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
+        writeStorage(BROWSER_CLEANUP_NEEDED_KEY, null);
+        removePendingUnsubscribeEndpoint(subscription.endpoint);
+        // Best-effort cleanup of any previously unresolved endpoints; failures stay queued.
+        await flushPendingUnsubscribeEndpoints(options, subscription.endpoint);
+        writeLocalPreference(false);
+        return {
+          mode: "web-push",
+          permission,
+          isIosNonStandalone: iosNonStandalone,
+          pushSupported: true,
+          localSupported: true,
+          endpoint: subscription.endpoint,
+        };
+      } catch (err) {
+        webPushError = err;
+        if (createdSubscription) {
+          if (postedToServer && !isCertainClientRejection(err)) {
+            try {
+              await unsubscribePushOnServer(createdSubscription.endpoint, options);
+              removePendingUnsubscribeEndpoint(createdSubscription.endpoint);
+            } catch {
+              addPendingUnsubscribeEndpoint(createdSubscription.endpoint);
+            }
+          }
           try {
-            await unsubscribePushOnServer(createdSubscription.endpoint, options);
-            removePendingUnsubscribeEndpoint(createdSubscription.endpoint);
+            const rolledBack = await createdSubscription.unsubscribe();
+            writeStorage(
+              UNCONFIRMED_PUSH_ENDPOINT_KEY,
+              rolledBack ? null : createdSubscription.endpoint,
+            );
           } catch {
-            addPendingUnsubscribeEndpoint(createdSubscription.endpoint);
+            writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, createdSubscription.endpoint);
           }
         }
-        try {
-          const rolledBack = await createdSubscription.unsubscribe();
-          writeStorage(
-            UNCONFIRMED_PUSH_ENDPOINT_KEY,
-            rolledBack ? null : createdSubscription.endpoint,
-          );
-        } catch {
-          writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, createdSubscription.endpoint);
-        }
       }
+    } else {
+      webPushError = new Error(
+        iosNonStandalone
+          ? "Add to Home Screen to enable iOS push notifications"
+          : registration && !activeRegistration
+            ? "Service Worker failed to activate"
+            : "Web Push is not supported in this browser",
+      );
     }
-  } else {
-    webPushError = new Error(
-      iosNonStandalone
-        ? "Add to Home Screen to enable iOS push notifications"
-        : registration && !activeRegistration
-          ? "Service Worker failed to activate"
-          : "Web Push is not supported in this browser",
-    );
-  }
 
-  if (!canFallbackLocal) {
-    writeLocalPreference(false);
-    throw webPushError instanceof Error
-      ? webPushError
-      : new Error("Failed to enable Web Push notifications");
-  }
+    if (!canFallbackLocal) {
+      writeLocalPreference(false);
+      throw webPushError instanceof Error
+        ? webPushError
+        : new Error("Failed to enable Web Push notifications");
+    }
 
-  writeLocalPreference(true);
-  return {
-    mode: "local",
-    permission,
-    isIosNonStandalone: iosNonStandalone,
-    pushSupported: Boolean(!iosNonStandalone && activeRegistration?.pushManager),
-    localSupported: true,
-  };
+    writeLocalPreference(true);
+    return {
+      mode: "local",
+      permission,
+      isIosNonStandalone: iosNonStandalone,
+      pushSupported: Boolean(!iosNonStandalone && activeRegistration?.pushManager),
+      localSupported: true,
+    };
+  });
 }
 
 export async function disableNotifications(
   options: PushApiOptions = {},
 ): Promise<NotificationStatus> {
-  writeLocalPreference(false);
+  return withPushLifecycleLock(async () => {
+    writeLocalPreference(false);
 
-  const registration =
-    options.registration !== undefined
-      ? options.registration
-      : await getExistingServiceWorkerRegistration();
-
-  let subscription: PushSubscription | null = null;
-  let lookupError: unknown = null;
-  if (registration?.pushManager) {
-    try {
-      subscription = await registration.pushManager.getSubscription();
-    } catch (err) {
-      lookupError = err;
+    let registration: ServiceWorkerRegistration | null = null;
+    let lookupError: unknown = null;
+    if (options.registration !== undefined) {
+      registration = options.registration;
+    } else {
+      try {
+        registration = await lookupServiceWorkerRegistrationStrict();
+      } catch (err) {
+        lookupError = err;
+      }
     }
-  }
 
-  // Queue every known endpoint (live, previously confirmed, and any still-pending endpoints).
-  if (subscription?.endpoint) {
-    addPendingUnsubscribeEndpoint(subscription.endpoint);
-  }
-  const confirmedEndpoint = readStorage(CONFIRMED_PUSH_ENDPOINT_KEY);
-  if (confirmedEndpoint) {
-    addPendingUnsubscribeEndpoint(confirmedEndpoint);
-  }
+    let subscription: PushSubscription | null = null;
+    if (!lookupError && registration?.pushManager) {
+      try {
+        subscription = await registration.pushManager.getSubscription();
+      } catch (err) {
+        lookupError = err;
+      }
+    }
 
-  const serverError = await flushPendingUnsubscribeEndpoints(options);
-  if (serverError) {
-    throw new Error(
-      serverError instanceof Error
-        ? `Failed to remove push subscription from server: ${serverError.message}`
-        : "Failed to remove push subscription from server",
-    );
-  }
+    // Queue every known endpoint (live, previously confirmed, and any still-pending endpoints).
+    if (subscription?.endpoint) {
+      addPendingUnsubscribeEndpoint(subscription.endpoint);
+    }
+    const confirmedEndpoint = readStorage(CONFIRMED_PUSH_ENDPOINT_KEY);
+    if (confirmedEndpoint) {
+      addPendingUnsubscribeEndpoint(confirmedEndpoint);
+    }
 
-  // All server endpoints are confirmed removed; now verify and clear browser state.
-  writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, null);
-
-  if (lookupError) {
-    writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
-    throw new Error(
-      lookupError instanceof Error
-        ? `Failed to verify browser push subscription state: ${lookupError.message}`
-        : "Failed to verify browser push subscription state",
-    );
-  }
-
-  if (subscription) {
-    let removed = false;
-    try {
-      removed = await subscription.unsubscribe();
-    } catch (err) {
-      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
+    const serverError = await flushPendingUnsubscribeEndpoints(options);
+    if (serverError) {
       throw new Error(
-        err instanceof Error
-          ? `Failed to unsubscribe push notifications in browser: ${err.message}`
-          : "Failed to unsubscribe push notifications in browser",
+        serverError instanceof Error
+          ? `Failed to remove push subscription from server: ${serverError.message}`
+          : "Failed to remove push subscription from server",
       );
     }
-    if (!removed) {
-      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
-      throw new Error("Browser failed to unsubscribe push notifications");
-    }
-    writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
-  }
 
-  writeStorage(BROWSER_CLEANUP_NEEDED_KEY, null);
-  return getNotificationStatus({ ...options, registration });
+    // All server endpoints are confirmed removed; now verify and clear browser state.
+    writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, null);
+
+    if (lookupError) {
+      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
+      throw new Error(
+        lookupError instanceof Error
+          ? `Failed to verify browser push subscription state: ${lookupError.message}`
+          : "Failed to verify browser push subscription state",
+      );
+    }
+
+    if (subscription) {
+      let removed = false;
+      try {
+        removed = await subscription.unsubscribe();
+      } catch (err) {
+        writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
+        throw new Error(
+          err instanceof Error
+            ? `Failed to unsubscribe push notifications in browser: ${err.message}`
+            : "Failed to unsubscribe push notifications in browser",
+        );
+      }
+      if (!removed) {
+        writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
+        throw new Error("Browser failed to unsubscribe push notifications");
+      }
+      writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
+    }
+
+    writeStorage(BROWSER_CLEANUP_NEEDED_KEY, null);
+    return getNotificationStatus({ ...options, registration });
+  });
 }
 
 export async function showLocalNotification(

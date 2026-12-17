@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PWA_ICON_SPECS, renderPwaIconPng } from "../scripts/pwaIcons";
 import {
   adaptWsFrame,
+  BROWSER_CLEANUP_NEEDED_KEY,
   buildWsNotificationPayload,
   disableNotifications,
   enableNotifications,
@@ -18,6 +19,7 @@ import {
   matchCardFromList,
   maybeNotifyWsEvent,
   parseNotificationNavigation,
+  PENDING_UNSUBSCRIBE_ENDPOINTS_KEY,
   sendTestNotification,
   showLocalNotification,
   urlBase64ToUint8Array,
@@ -601,6 +603,112 @@ describe("VAPID PushManager and localhost WS notification client", () => {
     );
   });
 
+  it("serializes concurrent Disable and Enable for the same endpoint so DELETE cannot delete a newly confirmed POST", async () => {
+    mockNotificationApi("granted", "granted");
+    Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
+
+    let activeSub: PushSubscription | null = {
+      endpoint: "https://push.example.test/sub/shared",
+      toJSON: () => ({
+        endpoint: "https://push.example.test/sub/shared",
+        keys: { p256dh: "k1", auth: "k2" },
+      }),
+      unsubscribe: vi.fn(async () => {
+        activeSub = null;
+        return true;
+      }),
+    } as unknown as PushSubscription;
+
+    mockServiceWorker({
+      pushManager: {
+        getSubscription: vi.fn(async () => activeSub),
+        subscribe: vi.fn(async () => {
+          activeSub = {
+            endpoint: "https://push.example.test/sub/shared",
+            toJSON: () => ({
+              endpoint: "https://push.example.test/sub/shared",
+              keys: { p256dh: "k1", auth: "k2" },
+            }),
+            unsubscribe: vi.fn(async () => {
+              activeSub = null;
+              return true;
+            }),
+          } as unknown as PushSubscription;
+          return activeSub;
+        }),
+      } as unknown as PushManager,
+      showNotification: vi.fn(async () => undefined),
+    });
+
+    const serverEndpoints = new Set<string>(["https://push.example.test/sub/shared"]);
+    const ops: string[] = [];
+    let releaseDelete!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/push/vapid-key") {
+        return new Response(JSON.stringify({ publicKey: "BPv_EA" }), { status: 200 });
+      }
+      if (url === "/api/push/subscribe" && method === "DELETE") {
+        ops.push("DELETE:start");
+        await deleteGate;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint: string };
+        serverEndpoints.delete(body.endpoint);
+        ops.push("DELETE:end");
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === "/api/push/subscribe" && method === "POST") {
+        ops.push("POST:start");
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint: string };
+        serverEndpoints.add(body.endpoint);
+        ops.push("POST:end");
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // Start Disable first (pauses mid-DELETE), then start Enable concurrently for the same endpoint
+    const disablePromise = disableNotifications({ fetchImpl });
+    const enablePromise = enableNotifications({
+      fetchImpl,
+      location: { protocol: "https:", hostname: "factory.example" },
+    });
+
+    // Release DELETE; Enable must wait until Disable finishes so POST runs AFTER DELETE
+    releaseDelete();
+    await disablePromise;
+    const enabled = await enablePromise;
+
+    expect(ops).toEqual(["DELETE:start", "DELETE:end", "POST:start", "POST:end"]);
+    expect(enabled.mode).toBe("web-push");
+    expect(serverEndpoints.has("https://push.example.test/sub/shared")).toBe(true);
+  });
+
+  it("preserves cleanup-needed when getRegistration rejects during Retry disable", async () => {
+    mockNotificationApi("granted", "granted");
+    window.localStorage.setItem(BROWSER_CLEANUP_NEEDED_KEY, "true");
+
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        register: vi.fn(async () => {
+          throw new Error("sw unavailable");
+        }),
+        getRegistration: vi.fn(async () => {
+          throw new Error("storage corrupted");
+        }),
+      },
+    });
+
+    await expect(disableNotifications()).rejects.toThrow(/storage corrupted/);
+    expect(window.localStorage.getItem(BROWSER_CLEANUP_NEEDED_KEY)).toBe("true");
+    expect((await getNotificationStatus()).mode).toBe("cleanup-needed");
+  });
+
   it("reports getSubscription lookup failure during disable and uses confirmed endpoint for server cleanup", async () => {
     mockNotificationApi("granted", "granted");
     Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
@@ -860,6 +968,49 @@ describe("VAPID PushManager and localhost WS notification client", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     ).toBeNull();
+
+    // 4b. Multiline "Asked (human): <line1>\n<line2>" matches cleanly
+    const multilineCard: CardItem = {
+      ...singleHumanCard[0]!,
+      id: "card-multiline",
+      question: "Should we enable canary rollout?\nInclude rollback guardrails.",
+    };
+    expect(
+      matchCardFromList([multilineCard], {
+        id: "ev-asked-multiline",
+        kind: "card",
+        taskKey: "ACME-12",
+        summary: "Asked (human): Should we enable canary rollout?\nInclude rollback guardrails.",
+        body: "Asked (human): Should we enable canary rollout?\nInclude rollback guardrails.",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      })?.id,
+    ).toBe("card-multiline");
+
+    // 4c. "Asked the person (card <ID>): <multiline question>" extracts explicit ID
+    expect(
+      matchCardFromList(detail.openCards, {
+        id: "ev-asked-person-card",
+        kind: "card",
+        taskKey: "ACME-12",
+        summary:
+          "Asked the person (card card-retry-cap): How long should failed webhooks retry?\nPlease confirm.",
+        body:
+          "Asked the person (card card-retry-cap): How long should failed webhooks retry?\nPlease confirm.",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      })?.id,
+    ).toBe("card-retry-cap");
+
+    // 4d. Gate question event when 1 card is open on the task resolves to that card
+    expect(
+      matchCardFromList(singleHumanCard, {
+        id: "ev-gate-q",
+        kind: "card",
+        taskKey: "ACME-12",
+        summary: "Gate question waiting for person approval on verify stage",
+        body: "Gate question waiting for person approval on verify stage",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      })?.id,
+    ).toBe("card-retry-cap");
 
     // 5. Exercise production useNotifications hook with actual daemon bodies
     const visSpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -1222,6 +1373,41 @@ describe("Workspace Notifications UI and click routing", () => {
     failBrowserUnsub = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry disable" }));
     expect(await screen.findByText("Off")).toBeInTheDocument();
+    fetchSpy.mockRestore();
+  });
+
+  it("keeps Retry disable actionable when browser permission is denied and daemon cleanup is pending", async () => {
+    mockNotificationApi("denied", "denied");
+    mockServiceWorker(null);
+    window.localStorage.setItem(
+      PENDING_UNSUBSCRIBE_ENDPOINTS_KEY,
+      JSON.stringify(["https://push.example.test/sub/orphaned"]),
+    );
+
+    const deletedEndpoints: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input) === "/api/push/subscribe" && init?.method === "DELETE") {
+        deletedEndpoints.push(String(init.body));
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    renderWorkspace();
+    await screen.findByRole("heading", { name: "2 cards need you" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    expect(await screen.findByText("Disable incomplete")).toBeInTheDocument();
+    const retryBtn = screen.getByRole("button", { name: "Retry disable" });
+    expect(retryBtn).toBeEnabled();
+
+    fireEvent.click(retryBtn);
+    expect(await screen.findByText("Blocked in browser")).toBeInTheDocument();
+    expect(deletedEndpoints).toEqual([
+      JSON.stringify({ endpoint: "https://push.example.test/sub/orphaned" }),
+    ]);
     fetchSpy.mockRestore();
   });
 

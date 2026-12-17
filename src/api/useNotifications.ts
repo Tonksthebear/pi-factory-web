@@ -14,19 +14,32 @@ import {
 import { isPersonHeldCard, type CardItem, type WsEventFrame } from "./types";
 
 const STOP_CARD_OPENED_RE = /^stop\s+card\s+([^\s:]+)\s+opened\b/i;
-const ASKED_HOLDER_RE = /^asked\s*\(([^)]+)\)\s*:\s*(.+)$/i;
+const ASKED_THE_PERSON_CARD_RE =
+  /^asked\s+the\s+(person|human|user)\s*\(\s*card\s+([^)\s]+)\s*\)\s*:\s*([\s\S]+)$/i;
+const ASKED_HOLDER_RE = /^asked\s*\(([^)]+)\)\s*:\s*([\s\S]+)$/i;
 
 function parseDaemonCardText(rawText: string): {
   extractedCardId?: string;
   extractedHolder?: string;
   extractedQuestion?: string;
+  hasExplicitQuestion: boolean;
 } {
   const trimmed = rawText.trim();
-  if (!trimmed) return {};
+  if (!trimmed) return { hasExplicitQuestion: false };
 
   const stopMatch = trimmed.match(STOP_CARD_OPENED_RE);
   if (stopMatch?.[1]) {
-    return { extractedCardId: stopMatch[1].trim() };
+    return { extractedCardId: stopMatch[1].trim(), hasExplicitQuestion: false };
+  }
+
+  const askedPersonCardMatch = trimmed.match(ASKED_THE_PERSON_CARD_RE);
+  if (askedPersonCardMatch?.[1] && askedPersonCardMatch[2] && askedPersonCardMatch[3]) {
+    return {
+      extractedHolder: askedPersonCardMatch[1].trim(),
+      extractedCardId: askedPersonCardMatch[2].trim(),
+      extractedQuestion: askedPersonCardMatch[3].trim(),
+      hasExplicitQuestion: true,
+    };
   }
 
   const askedMatch = trimmed.match(ASKED_HOLDER_RE);
@@ -34,19 +47,24 @@ function parseDaemonCardText(rawText: string): {
     return {
       extractedHolder: askedMatch[1].trim(),
       extractedQuestion: askedMatch[2].trim(),
+      hasExplicitQuestion: true,
     };
   }
 
-  return {};
+  return { hasExplicitQuestion: false };
+}
+
+function normalizeWhitespace(value: string): string {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 /**
  * Resolves a WebSocket card event against ALL open cards (human and agent alike)
  * before any holder check. Supports live daemon formats:
  * - "Stop card <ID> opened ..."
- * - "Asked (<holder>): <question>"
- * Returns null when an ID is not found, when non-empty text does not match any
- * card, or when multiple cards match ambiguously.
+ * - "Asked the person (card <ID>): <question>" (including multiline questions)
+ * - "Asked (<holder>): <question>" (including multiline questions)
+ * - Gate question events (e.g. "Gate question ... waiting for person")
  */
 export function matchCardFromList(
   cards: CardItem[],
@@ -84,12 +102,12 @@ export function matchCardFromList(
     scoped = holderMatches;
   }
 
-  const compareText = (parsed.extractedQuestion ?? rawHint).trim().toLowerCase();
+  const compareText = normalizeWhitespace(parsed.extractedQuestion ?? rawHint);
   if (compareText) {
     const matches = scoped.filter((card) => {
-      const title = card.title.trim().toLowerCase();
-      const question = card.question.trim().toLowerCase();
-      const summary = card.summary.trim().toLowerCase();
+      const title = normalizeWhitespace(card.title);
+      const question = normalizeWhitespace(card.question);
+      const summary = normalizeWhitespace(card.summary);
       return (
         question === compareText ||
         title === compareText ||
@@ -98,9 +116,21 @@ export function matchCardFromList(
         (title.length > 0 && compareText.includes(title))
       );
     });
-    return matches.length === 1 ? matches[0]! : null;
+    if (matches.length === 1) {
+      return matches[0]!;
+    }
+    if (matches.length > 1) {
+      return null;
+    }
+    // An explicit Asked (<holder>): <question> with non-matching text must never
+    // fall back to an unrelated open card.
+    if (parsed.hasExplicitQuestion) {
+      return null;
+    }
   }
 
+  // Generic / gate-question card event with no explicit ID or Asked question:
+  // unambiguously resolve when exactly one card is open on the task.
   return scoped.length === 1 ? scoped[0]! : null;
 }
 
