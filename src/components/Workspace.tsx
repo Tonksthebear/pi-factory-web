@@ -274,27 +274,35 @@ export function Workspace() {
       const target = parseNotificationNavigation(input);
       if (!target.taskKey && !target.cardId) return;
 
-      setConsoleZoomed(false);
-      if (target.taskKey) {
-        setSelectedProjectId(null);
-        setSelectedTaskKey(target.taskKey);
-        if (!isDesktop) {
-          setMobileTab("work");
-        }
-      }
       if (target.cardId) {
-        setHighlightedCardId(target.cardId);
-        setHighlightRequestKey((prev) => prev + 1);
         const matchedCard = allCards.find((card) => card.id === target.cardId);
         if (matchedCard) {
           applyCardNavigation(matchedCard, target.taskKey);
           setPendingCardNav(null);
-        } else {
-          setPendingCardNav({ cardId: target.cardId, taskKey: target.taskKey });
+          return;
         }
-      } else {
-        setPendingCardNav(null);
+        // Provisional selection until the card arrives on the next bootstrap refresh.
+        setConsoleZoomed(false);
+        if (target.taskKey) {
+          setSelectedProjectId(null);
+          setSelectedTaskKey(target.taskKey);
+          if (!isDesktop) {
+            setMobileTab("work");
+          }
+        }
+        setHighlightedCardId(target.cardId);
+        setHighlightRequestKey((prev) => prev + 1);
+        setPendingCardNav({ cardId: target.cardId, taskKey: target.taskKey });
+        return;
       }
+
+      setConsoleZoomed(false);
+      setSelectedProjectId(null);
+      setSelectedTaskKey(target.taskKey!);
+      if (!isDesktop) {
+        setMobileTab("work");
+      }
+      setPendingCardNav(null);
     },
     [allCards, applyCardNavigation, isDesktop],
   );

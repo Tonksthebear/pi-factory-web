@@ -11,35 +11,51 @@ import {
   type FactoryNavigateMessage,
   type NotificationStatus,
 } from "./push";
-import { isPersonHeldCard, type CardItem, type WsEventFrame } from "./types";
+import type { CardItem, WsEventFrame } from "./types";
 
-function matchCardFromList(cards: CardItem[], event: WsEventFrame["event"]): CardItem | null {
+/**
+ * Resolves a WebSocket card event against ALL open cards (human and agent alike)
+ * before any holder check. Returns null when no card matches or when multiple
+ * cards are equally plausible so an agent card can never be misattributed to an
+ * existing human-held card.
+ */
+export function matchCardFromList(
+  cards: CardItem[],
+  event: WsEventFrame["event"],
+): CardItem | null {
   if (event.cardId) {
     return cards.find((card) => card.id === event.cardId) ?? null;
   }
 
-  const candidates = cards.filter(
-    (card) => isPersonHeldCard(card) && (!event.taskKey || card.taskKey === event.taskKey),
-  );
-  if (candidates.length === 0) {
+  const scoped = event.taskKey
+    ? cards.filter((card) => card.taskKey === event.taskKey)
+    : cards;
+  if (scoped.length === 0) {
     return null;
   }
 
   const hint = (event.body ?? event.summary ?? "").trim().toLowerCase();
   if (hint) {
-    const exactMatch = candidates.find(
-      (card) =>
-        card.title.trim().toLowerCase() === hint ||
-        card.question.trim().toLowerCase() === hint ||
-        card.summary.trim().toLowerCase() === hint ||
-        hint.includes(card.title.trim().toLowerCase()),
-    );
-    if (exactMatch) {
-      return exactMatch;
+    const matches = scoped.filter((card) => {
+      const title = card.title.trim().toLowerCase();
+      const question = card.question.trim().toLowerCase();
+      const summary = card.summary.trim().toLowerCase();
+      return (
+        title === hint ||
+        question === hint ||
+        summary === hint ||
+        (title.length > 0 && hint.includes(title))
+      );
+    });
+    if (matches.length === 1) {
+      return matches[0]!;
+    }
+    if (matches.length > 1) {
+      return null;
     }
   }
 
-  return [...candidates].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
+  return scoped.length === 1 ? scoped[0]! : null;
 }
 
 export interface UseNotificationsOptions {
@@ -79,6 +95,13 @@ export function useNotifications({
   const statusRef = useRef<NotificationStatus>(status);
   statusRef.current = status;
 
+  const refreshStatus = useCallback(async () => {
+    const next = await getNotificationStatus();
+    statusRef.current = next;
+    setStatus(next);
+    return next;
+  }, []);
+
   useEffect(() => {
     let active = true;
     void getNotificationStatus().then((next) => {
@@ -115,22 +138,37 @@ export function useNotifications({
   }, []);
 
   const enable = useCallback(async () => {
-    const next = await enableNotifications();
-    statusRef.current = next;
-    setStatus(next);
-    return next;
-  }, []);
+    try {
+      const next = await enableNotifications();
+      statusRef.current = next;
+      setStatus(next);
+      return next;
+    } catch (err) {
+      await refreshStatus().catch(() => undefined);
+      throw err;
+    }
+  }, [refreshStatus]);
 
   const disable = useCallback(async () => {
-    const next = await disableNotifications();
-    statusRef.current = next;
-    setStatus(next);
-    return next;
-  }, []);
+    try {
+      const next = await disableNotifications();
+      statusRef.current = next;
+      setStatus(next);
+      return next;
+    } catch (err) {
+      await refreshStatus().catch(() => undefined);
+      throw err;
+    }
+  }, [refreshStatus]);
 
   const sendTest = useCallback(async () => {
-    await sendTestNotification(statusRef.current);
-  }, []);
+    try {
+      await sendTestNotification(statusRef.current);
+    } catch (err) {
+      await refreshStatus().catch(() => undefined);
+      throw err;
+    }
+  }, [refreshStatus]);
 
   const resolveCard = useCallback(
     async (event: WsEventFrame["event"]): Promise<CardItem | null> => {
@@ -138,8 +176,7 @@ export function useNotifications({
       if (event.taskKey) {
         try {
           const detail = await client.getTaskDetailForSource(source, event.taskKey);
-          const matched = matchCardFromList(detail.openCards, event);
-          if (matched) return matched;
+          return matchCardFromList(detail.openCards, event);
         } catch {
           // Fall back to bootstrap lookup
         }

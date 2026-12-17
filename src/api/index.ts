@@ -50,6 +50,7 @@ export {
   arrayBufferToBase64Url,
   buildNotificationUrl,
   buildWsNotificationPayload,
+  CONFIRMED_PUSH_ENDPOINT_KEY,
   disableNotifications,
   enableNotifications,
   FACTORY_NAVIGATE_EVENT,
@@ -72,6 +73,7 @@ export {
   UNCONFIRMED_PUSH_ENDPOINT_KEY,
   unsubscribePushOnServer,
   urlBase64ToUint8Array,
+  waitForRegistrationActive,
   type FactoryNavigateMessage,
   type NotificationMode,
   type NotificationPayload,
@@ -82,6 +84,7 @@ export {
   type VapidKeyResponse,
 } from "./push";
 export {
+  matchCardFromList,
   useNotifications,
   type UseNotificationsOptions,
   type UseNotificationsResult,

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import vm from "node:vm";
 import { QueryClient } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PWA_ICON_SPECS, renderPwaIconPng } from "../scripts/pwaIcons";
 import {
@@ -11,13 +11,17 @@ import {
   disableNotifications,
   enableNotifications,
   FactoryClient,
+  FactoryClientProvider,
   factoryQueryKeys,
   getNotificationStatus,
   isIosNonStandalone,
+  matchCardFromList,
   maybeNotifyWsEvent,
   parseNotificationNavigation,
   sendTestNotification,
+  showLocalNotification,
   urlBase64ToUint8Array,
+  useNotifications,
   type BootstrapResponse,
   type CardItem,
   type WsEventFrame,
@@ -440,7 +444,7 @@ describe("VAPID PushManager and localhost WS notification client", () => {
     expect(disabled.mode).toBe("off");
   });
 
-  it("rolls back incomplete browser subscriptions and reports Web Push errors on HTTPS instead of falling back to local mode", async () => {
+  it("rolls back incomplete browser subscriptions, reconciles uncertain POST failures, and reports Web Push errors on HTTPS", async () => {
     mockNotificationApi("granted", "granted");
     Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
 
@@ -469,14 +473,26 @@ describe("VAPID PushManager and localhost WS notification client", () => {
       showNotification: vi.fn(async () => undefined),
     });
 
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input) === "/api/push/vapid-key") {
+    let failCleanupDelete = true;
+    const deleteCalls: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/push/vapid-key") {
         return new Response(JSON.stringify({ publicKey: "BPv_EA" }), { status: 200 });
       }
+      if (url === "/api/push/subscribe" && method === "DELETE") {
+        deleteCalls.push(String(init?.body ?? ""));
+        if (failCleanupDelete) {
+          return new Response(JSON.stringify({ error: "offline" }), { status: 503 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      // Uncertain 500 on POST (daemon might have stored it)
       return new Response(JSON.stringify({ error: "storage failed" }), { status: 500 });
     }) as unknown as typeof fetch;
 
-    // On HTTPS: rejects, rolls back browser subscription, does NOT switch to local
+    // On HTTPS: rejects, attempts daemon DELETE cleanup, rolls back browser sub, and retains pending endpoint if DELETE failed
     await expect(
       enableNotifications({
         fetchImpl,
@@ -484,29 +500,298 @@ describe("VAPID PushManager and localhost WS notification client", () => {
       }),
     ).rejects.toThrow(/storage failed/);
     expect(unsubscribe).toHaveBeenCalledTimes(1);
-    expect((await getNotificationStatus()).mode).toBe("off");
+    expect(deleteCalls).toHaveLength(1);
+    expect(deleteCalls[0]).toContain("https://push.example.test/sub/rollback");
 
-    // On http://127.0.0.1: rolls back incomplete subscription and falls back cleanly to local
+    // Subsequent disable cleans up the retained daemon endpoint once reachable
+    failCleanupDelete = false;
+    const cleaned = await disableNotifications({ fetchImpl });
+    expect(deleteCalls).toHaveLength(2);
+    expect(cleaned.mode).toBe("off");
+
+    // On http://127.0.0.1: rolls back incomplete subscription, cleans up daemon, and falls back cleanly to local
     const localStatus = await enableNotifications({
       fetchImpl,
       location: { protocol: "http:", hostname: "127.0.0.1" },
     });
     expect(unsubscribe).toHaveBeenCalledTimes(2);
     expect(localStatus.mode).toBe("local");
-    // Reload check stays local, NOT web-push
     expect((await getNotificationStatus()).mode).toBe("local");
   });
 
-  it("resolves raw daemon WS card frames, waits for active SW, and falls back to Notification API on delivery errors", async () => {
+  it("reports getSubscription lookup failure during disable and uses confirmed endpoint for server cleanup", async () => {
+    mockNotificationApi("granted", "granted");
+    Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
+
+    const mockSub = {
+      endpoint: "https://push.example.test/sub/confirmed",
+      toJSON: () => ({
+        endpoint: "https://push.example.test/sub/confirmed",
+        keys: { p256dh: "p256dh-val", auth: "auth-val" },
+      }),
+      unsubscribe: vi.fn(async () => true),
+    } as unknown as PushSubscription;
+
+    let failLookup = false;
+    mockServiceWorker({
+      pushManager: {
+        getSubscription: vi.fn(async () => {
+          if (failLookup) throw new Error("push manager unavailable");
+          return mockSub;
+        }),
+        subscribe: vi.fn(async () => mockSub),
+      } as unknown as PushManager,
+      showNotification: vi.fn(async () => undefined),
+    });
+
+    const deletedEndpoints: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/push/vapid-key") {
+        return new Response(JSON.stringify({ publicKey: "BPv_EA" }), { status: 200 });
+      }
+      if (String(input) === "/api/push/subscribe" && init?.method === "DELETE") {
+        deletedEndpoints.push(String(init.body));
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const enabled = await enableNotifications({
+      fetchImpl,
+      location: { protocol: "https:", hostname: "factory.example" },
+    });
+    expect(enabled.mode).toBe("web-push");
+
+    // If getSubscription throws during disable, daemon DELETE still runs for confirmed endpoint AND disable rejects
+    failLookup = true;
+    await expect(disableNotifications({ fetchImpl })).rejects.toThrow(
+      /Failed to verify browser push subscription state/,
+    );
+    expect(deletedEndpoints).toEqual([
+      JSON.stringify({ endpoint: "https://push.example.test/sub/confirmed" }),
+    ]);
+  });
+
+  it("waits for registration activation in Web Push and does not hang on failed registration in local fallback", async () => {
+    const { instances } = mockNotificationApi("granted", "granted");
+    Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
+
+    // 1. Failed registration with a never-resolving navigator.serviceWorker.ready falls back immediately to Window Notification
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        register: vi.fn(async () => {
+          throw new Error("sw register failed");
+        }),
+        getRegistration: vi.fn(async () => undefined),
+        ready: new Promise(() => undefined), // never resolves!
+      },
+    });
+
+    const shown = await showLocalNotification({
+      title: "Fallback alert",
+      body: "Delivered via Window Notification",
+      url: "/",
+      kind: "test",
+    });
+    expect(shown).toBe(true);
+    expect(instances).toHaveLength(1);
+    expect(instances[0]!.title).toBe("Fallback alert");
+
+    // 2. Web Push waits for installing worker to activate before calling pushManager.subscribe
+    const stateListeners = new Set<() => void>();
+    const installingWorker = {
+      state: "installing" as ServiceWorkerState,
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === "statechange") stateListeners.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === "statechange") stateListeners.delete(cb);
+      }),
+    };
+    const subscribe = vi.fn(async () => ({
+      endpoint: "https://push.example.test/sub/activated",
+      toJSON: () => ({
+        endpoint: "https://push.example.test/sub/activated",
+        keys: { p256dh: "k1", auth: "k2" },
+      }),
+      unsubscribe: vi.fn(async () => true),
+    }));
+    const reg = {
+      active: null as ServiceWorker | null,
+      installing: installingWorker as unknown as ServiceWorker,
+      waiting: null,
+      pushManager: {
+        getSubscription: vi.fn(async () => null),
+        subscribe,
+      },
+    } as unknown as ServiceWorkerRegistration;
+
+    mockServiceWorker(reg);
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/push/vapid-key") {
+        return new Response(JSON.stringify({ publicKey: "BPv_EA" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const enablePromise = enableNotifications({
+      fetchImpl,
+      location: { protocol: "https:", hostname: "factory.example" },
+    });
+
+    // Subscribe has NOT been called yet while worker is still installing
+    await Promise.resolve();
+    expect(subscribe).not.toHaveBeenCalled();
+
+    // Transition worker to activated
+    installingWorker.state = "activated";
+    (reg as { active: ServiceWorker | null }).active = installingWorker as unknown as ServiceWorker;
+    for (const cb of stateListeners) cb();
+
+    const result = await enablePromise;
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(result.mode).toBe("web-push");
+  });
+
+  it("re-checks visibility after async card lookup and SW activation before showing a background alert", async () => {
+    mockNotificationApi("granted", "granted");
+    const showNotification = vi.fn(async () => undefined);
+    mockServiceWorker({ showNotification });
+
+    const status = await enableNotifications({
+      location: { protocol: "http:", hostname: "127.0.0.1" },
+    });
+
+    let currentVisibility: DocumentVisibilityState = "hidden";
+    const rawFrame = adaptWsFrame({
+      type: "event",
+      event: {
+        id: "ev-race",
+        kind: "card",
+        task_key: "ACME-12",
+        body: "Choose webhook retry retention window",
+      },
+    }) as WsEventFrame;
+
+    // User returns to the tab while resolveCard is awaiting
+    const delivered = await maybeNotifyWsEvent(rawFrame, status, {
+      getVisibilityState: () => currentVisibility,
+      resolveCard: async () => {
+        currentVisibility = "visible";
+        return {
+          id: "card-retry-cap",
+          taskKey: "ACME-12",
+          projectId: "proj-acme",
+          title: "Choose webhook retry retention window",
+          summary: "Select retry window",
+          question: "How long?",
+          kind: "decision",
+          holder: "person",
+          options: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+      },
+    });
+
+    expect(delivered).toBe(false);
+    expect(showNotification).not.toHaveBeenCalled();
+  });
+
+  it("matches against all cards before checking holder and suppresses agent-held or ambiguous events in production useNotifications", async () => {
+    mockNotificationApi("granted", "granted");
+    const showNotification = vi.fn(async () => undefined);
+    mockServiceWorker({ showNotification });
+
+    // Demo store has BOTH human-held card-retry-cap AND agent-held card-agent-held on ACME-12
+    const client = new FactoryClient({ demo: true });
+    const detail = await client.getTaskDetail("ACME-12");
+
+    // 1. Agent card event uniquely matches agent card (NOT the existing human card)
+    const agentMatched = matchCardFromList(detail.openCards, {
+      id: "ev-agent",
+      kind: "card",
+      taskKey: "ACME-12",
+      summary: "Internal delegate check on migration index",
+      body: "Internal delegate check on migration index",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(agentMatched?.id).toBe("card-agent-held");
+    expect(agentMatched?.holder).toBe("agent");
+
+    // 2. Ambiguous event with 2 open cards on ACME-12 returns null
+    expect(
+      matchCardFromList(detail.openCards, {
+        id: "ev-ambig",
+        kind: "card",
+        taskKey: "ACME-12",
+        summary: "Unrelated generic text",
+        body: "Unrelated generic text",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+    ).toBeNull();
+
+    // 3. Exercise the production useNotifications hook end-to-end with a hidden document
+    const visSpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <FactoryClientProvider client={client}>{children}</FactoryClientProvider>
+    );
+    const { result } = renderHook(() => useNotifications({ onNavigate: vi.fn() }), { wrapper });
+
+    await act(async () => {
+      await result.current.enable();
+    });
+    expect(result.current.status.mode).toBe("local");
+
+    // Agent-held card event on ACME-12 -> suppressed (does NOT fire human card alert!)
+    const agentWsFrame = adaptWsFrame({
+      type: "event",
+      event: {
+        id: "ev-agent-ws",
+        kind: "card",
+        task_key: "ACME-12",
+        body: "Internal delegate check on migration index",
+      },
+    }) as WsEventFrame;
+    await act(async () => {
+      result.current.notifyWsEvent(agentWsFrame);
+      await Promise.resolve();
+    });
+    expect(showNotification).not.toHaveBeenCalled();
+
+    // Human-held card event on ACME-12 -> fires with exact card-retry-cap link
+    const humanWsFrame = adaptWsFrame({
+      type: "event",
+      event: {
+        id: "ev-human-ws",
+        kind: "card",
+        task_key: "ACME-12",
+        body: "Choose webhook retry retention window",
+      },
+    }) as WsEventFrame;
+    act(() => {
+      result.current.notifyWsEvent(humanWsFrame);
+    });
+    await waitFor(() => {
+      expect(showNotification).toHaveBeenCalledWith(
+        "Choose webhook retry retention window",
+        expect.objectContaining({
+          tag: "card:card-retry-cap",
+          data: expect.objectContaining({
+            taskKey: "ACME-12",
+            cardId: "card-retry-cap",
+            url: "/?task=ACME-12&card=card-retry-cap",
+          }),
+        }),
+      );
+    });
+    visSpy.mockRestore();
+  });
+
+  it("resolves raw daemon WS card frames and falls back to Notification API on delivery errors", async () => {
     const { instances } = mockNotificationApi("granted", "granted");
 
     const showNotification = vi.fn(async () => undefined);
-    const readyReg = { active: {} as ServiceWorker, showNotification };
-    // Register returns installing worker (active: null), ready resolves to active worker
-    mockServiceWorker(
-      { active: null, showNotification: vi.fn(async () => { throw new Error("not active"); }) },
-      readyReg,
-    );
+    mockServiceWorker({ active: {} as ServiceWorker, showNotification });
 
     const status = await enableNotifications({
       location: { protocol: "http:", hostname: "127.0.0.1" },
@@ -689,6 +974,26 @@ describe("Workspace Notifications UI and click routing", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Disable" }));
     expect(await screen.findByText("Off")).toBeInTheDocument();
+  });
+
+  it("reports revoked permission on local Send test and updates the menu badge to Blocked in browser", async () => {
+    const { MockNotification } = mockNotificationApi("default", "granted");
+    const showNotification = vi.fn(async () => undefined);
+    mockServiceWorker({ showNotification });
+
+    renderWorkspace();
+    await screen.findByRole("heading", { name: "2 cards need you" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+    expect(await screen.findByText("Local notifications active")).toBeInTheDocument();
+
+    // User revokes browser notification permission while popover is still showing local active
+    MockNotification.permission = "denied";
+    fireEvent.click(screen.getByRole("button", { name: "Send test" }));
+
+    expect(await screen.findByText("Blocked in browser")).toBeInTheDocument();
+    expect(showNotification).not.toHaveBeenCalled();
   });
 
   it("opens Task Dashboard from /tasks/<KEY>?card=<ID>, switches from Checks to Overview once and scrolls after mount, and exits full-screen console zoom", async () => {
