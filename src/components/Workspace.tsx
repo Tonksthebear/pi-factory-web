@@ -77,6 +77,7 @@ export function Workspace() {
   const [workFilter, setWorkFilter] = useState<WorkFilter>("active");
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThreadFallback, setSelectedThreadFallback] = useState<ThreadSummary | null>(null);
   const [consoleZoomed, setConsoleZoomed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -157,10 +158,13 @@ export function Workspace() {
     [filteredTasks],
   );
 
-  const selectedThread = useMemo(
-    () => allThreads.find((th) => th.id === selectedThreadId) ?? null,
-    [allThreads, selectedThreadId],
-  );
+  const selectedThread = useMemo(() => {
+    if (!selectedThreadId) return null;
+    return (
+      allThreads.find((th) => th.id === selectedThreadId) ??
+      (selectedThreadFallback?.id === selectedThreadId ? selectedThreadFallback : null)
+    );
+  }, [allThreads, selectedThreadId, selectedThreadFallback]);
 
   const selectedThreadTask = useMemo(
     () =>
@@ -189,8 +193,9 @@ export function Workspace() {
   );
 
   const handleOpenThread = useCallback(
-    (threadId: string) => {
+    (threadId: string, fallbackThread?: ThreadSummary) => {
       setSelectedThreadId(threadId);
+      setSelectedThreadFallback(fallbackThread ?? null);
       if (!isDesktop) {
         setMobileTab("threads");
       }
@@ -587,6 +592,7 @@ export function Workspace() {
                   ? () => {
                       setConsoleZoomed(false);
                       setSelectedThreadId(null);
+                      setSelectedThreadFallback(null);
                     }
                   : undefined
               }
@@ -658,6 +664,7 @@ export function Workspace() {
                   onClose={() => {
                     setConsoleZoomed(false);
                     setSelectedThreadId(null);
+                    setSelectedThreadFallback(null);
                   }}
                   onOpenTask={handleSelectTask}
                   onSendMessage={handleSendMessage}

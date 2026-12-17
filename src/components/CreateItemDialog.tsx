@@ -118,7 +118,7 @@ export function CreateItemDialog({
     if (structured) {
       const proof = criteriaText
         .split(/\r?\n/)
-        .map((line) => line.replace(/^\s*[-*\d.)]+\s*/, "").trim())
+        .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "").trim())
         .filter(Boolean);
 
       await onCreateTask({

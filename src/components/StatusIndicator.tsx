@@ -1,9 +1,13 @@
 import {
   IconAlertCircle,
+  IconAlertTriangle,
   IconCircleCheck,
+  IconCircleDashed,
   IconCircleX,
   IconClock,
+  IconClockHour4,
   IconGitMerge,
+  IconHelpCircle,
   IconLoader2,
   IconPlayerPause,
   IconShieldCheck,
@@ -22,7 +26,8 @@ export type TaskVisualState =
   | "queued"
   | "drafting"
   | "done"
-  | "cancelled";
+  | "cancelled"
+  | "unknown";
 
 export interface TaskStateMeta {
   state: TaskVisualState;
@@ -114,6 +119,14 @@ const TASK_STATE_META: Record<TaskVisualState, TaskStateMeta> = {
     bgClass: "bg-[var(--surface-muted)]",
     animClass: "",
   },
+  unknown: {
+    state: "unknown",
+    label: "Unknown",
+    description: "Current state has not been loaded yet",
+    colorClass: "text-[var(--text-subtle)]",
+    bgClass: "bg-[var(--surface-muted)]",
+    animClass: "",
+  },
 };
 
 export function resolveTaskVisualState(
@@ -131,27 +144,31 @@ export function resolveTaskVisualState(
   const raw = (task.rawPhase ?? "").trim().toLowerCase();
   const stage = (task.stage ?? "").trim().toLowerCase();
 
-  if (raw === "shaping" || stage.includes("shap")) return "shaping";
-  if (raw === "merging" || stage.includes("merg")) return "merging";
-  if (
-    raw === "gating" ||
-    task.phase === "review" ||
-    stage.includes("verif") ||
-    stage.includes("review") ||
-    stage.includes("gate")
-  ) {
-    return "gating";
+  // Explicit rawPhase takes precedence over stage label
+  if (raw === "shaping") return "shaping";
+  if (raw === "drafting") return "drafting";
+  if (raw === "merging") return "merging";
+  if (raw === "gating") return "gating";
+  if (raw === "building" || raw === "working" || raw === "acting") return "building";
+  if (raw === "queued") return "queued";
+
+  // Normalized phase takes precedence over stage label
+  if (task.phase === "queued") {
+    if (stage === "shaping") return "shaping";
+    if (stage === "draft") return "drafting";
+    return "queued";
   }
-  if (raw === "drafting" || stage === "draft") return "drafting";
-  if (
-    raw === "building" ||
-    task.phase === "running" ||
-    task.phase === "active" ||
-    stage.includes("build")
-  ) {
+  if (task.phase === "review") return "gating";
+  if (task.phase === "blocked") return "paused";
+
+  if (task.phase === "running" || task.phase === "active") {
+    if (stage.includes("merg")) return "merging";
+    if (stage.includes("verif") || stage.includes("gate") || stage.includes("review")) {
+      return "gating";
+    }
     return "building";
   }
-  if (task.phase === "blocked") return "paused";
+
   return "queued";
 }
 
@@ -185,6 +202,8 @@ function renderTaskIcon(state: TaskVisualState, size: number, animClass: string)
       return <IconCircleCheck size={size} className={iconClass} aria-hidden="true" />;
     case "cancelled":
       return <IconCircleX size={size} className={iconClass} aria-hidden="true" />;
+    case "unknown":
+      return <IconHelpCircle size={size} className={iconClass} aria-hidden="true" />;
   }
 }
 
@@ -209,7 +228,7 @@ export function TaskStatusIndicator({
   className,
   tooltipSuffix,
 }: TaskStatusIndicatorProps) {
-  const visualState = explicitState ?? (task ? resolveTaskVisualState(task) : "queued");
+  const visualState = explicitState ?? (task ? resolveTaskVisualState(task) : "unknown");
   const meta = TASK_STATE_META[visualState];
   const tooltip = tooltipSuffix
     ? `${meta.label} — ${tooltipSuffix}`
@@ -253,7 +272,6 @@ interface AgentStateMeta {
   state: AgentVisualState;
   label: string;
   description: string;
-  dotClass: string;
   textClass: string;
   animClass: string;
   interactive: boolean;
@@ -264,16 +282,14 @@ const AGENT_STATE_META: Record<AgentVisualState, AgentStateMeta> = {
     state: "active",
     label: "Active",
     description: "Agent is actively running and can be steered",
-    dotClass: "bg-[var(--info)]",
     textClass: "text-[var(--info)]",
-    animClass: "pfw-anim-pulse",
+    animClass: "pfw-anim-spin",
     interactive: true,
   },
   waiting: {
     state: "waiting",
     label: "Waiting",
     description: "Agent is waiting for input or a decision",
-    dotClass: "bg-[var(--warning)]",
     textClass: "text-[var(--warning)]",
     animClass: "pfw-anim-pulse",
     interactive: true,
@@ -282,7 +298,6 @@ const AGENT_STATE_META: Record<AgentVisualState, AgentStateMeta> = {
     state: "idle",
     label: "Idle",
     description: "Agent is idle and ready for a message",
-    dotClass: "bg-[var(--text-subtle)]",
     textClass: "text-[var(--text-muted)]",
     animClass: "",
     interactive: true,
@@ -291,8 +306,7 @@ const AGENT_STATE_META: Record<AgentVisualState, AgentStateMeta> = {
     state: "retired",
     label: "Retired",
     description: "Agent session finished; transcript is read-only",
-    dotClass: "bg-[var(--success)]",
-    textClass: "text-[var(--text-subtle)]",
+    textClass: "text-[var(--success)]",
     animClass: "",
     interactive: false,
   },
@@ -300,7 +314,6 @@ const AGENT_STATE_META: Record<AgentVisualState, AgentStateMeta> = {
     state: "error",
     label: "Error",
     description: "Agent encountered an error",
-    dotClass: "bg-[var(--danger)]",
     textClass: "text-[var(--danger)]",
     animClass: "",
     interactive: true,
@@ -326,13 +339,31 @@ export function isAgentInteractive(status: ThreadStatus): boolean {
   return AGENT_STATE_META[resolveAgentVisualState(status)].interactive;
 }
 
+function renderAgentIcon(state: AgentVisualState, size: number, animClass: string) {
+  const iconClass = cn("shrink-0", animClass);
+  switch (state) {
+    case "active":
+      return <IconLoader2 size={size} className={iconClass} aria-hidden="true" />;
+    case "waiting":
+      return <IconClockHour4 size={size} className={iconClass} aria-hidden="true" />;
+    case "idle":
+      return <IconCircleDashed size={size} className={iconClass} aria-hidden="true" />;
+    case "retired":
+      return <IconCircleCheck size={size} className={iconClass} aria-hidden="true" />;
+    case "error":
+      return <IconAlertTriangle size={size} className={iconClass} aria-hidden="true" />;
+  }
+}
+
 export function AgentStatusIndicator({
   status,
   showLabel = true,
+  size = 12,
   className,
 }: {
   status: ThreadStatus;
   showLabel?: boolean;
+  size?: number;
   className?: string;
 }) {
   const visualState = resolveAgentVisualState(status);
@@ -343,12 +374,9 @@ export function AgentStatusIndicator({
       title={`${meta.label}: ${meta.description}`}
       aria-label={`Agent status: ${meta.label}`}
       data-agent-status={visualState}
-      className={cn("inline-flex items-center gap-1.5 text-[11px] font-medium", meta.textClass, className)}
+      className={cn("inline-flex items-center gap-1 text-[11px] font-medium", meta.textClass, className)}
     >
-      <span
-        aria-hidden="true"
-        className={cn("h-2 w-2 rounded-full shrink-0", meta.dotClass, meta.animClass)}
-      />
+      {renderAgentIcon(visualState, size, meta.animClass)}
       {showLabel && <span>{meta.label}</span>}
     </span>
   );

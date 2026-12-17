@@ -25,6 +25,7 @@ import {
   type CriterionStatus,
   type ProjectSummary,
   type TaskDetail,
+  type TaskPhase,
   type TaskSummary,
   type ThreadSummary,
 } from "../api";
@@ -33,7 +34,6 @@ import { cn } from "../lib/utils";
 import {
   AgentStatusIndicator,
   isAgentInteractive,
-  resolveTaskVisualState,
   TaskStatusIndicator,
 } from "./StatusIndicator";
 import { Badge } from "./ui/Badge";
@@ -51,72 +51,138 @@ export interface TaskDashboardProps {
   onSelectProject: (projectId: string) => void;
   onBack: () => void;
   onSelectTask: (taskKey: string) => void;
-  onOpenThread: (threadId: string) => void;
+  onOpenThread: (threadId: string, thread?: ThreadSummary) => void;
   onDecideCard: (card: CardItem, optionId: string) => void;
   onTogglePause: (taskKey: string, paused: boolean) => void;
 }
 
 type DashboardSubTab = "overview" | "checks" | "related" | "activity";
 
-type StepStatus = "passed" | "active" | "failed" | "upcoming";
+export type StepStatus = "passed" | "active" | "failed" | "upcoming";
 
-interface PipelineStep {
+export interface PipelineStep {
   id: string;
   label: string;
   status: StepStatus;
 }
 
-function computePipelineSteps(detail: TaskDetail): PipelineStep[] {
-  const visualState = resolveTaskVisualState(detail);
-  const latestRun = detail.gateRuns[0];
-  const hasFailedChecks =
-    latestRun?.checks.some((c) => c.outcome === "failed") ?? false;
-  const hasFailedReview =
-    latestRun?.reviews.some((r) => r.outcome === "changes_requested") ?? false;
-  const allChecksPassed =
-    (latestRun?.checks.length ?? 0) > 0 &&
-    latestRun!.checks.every((c) => c.outcome === "passed");
-  const reviewApproved =
-    (latestRun?.reviews.length ?? 0) > 0 &&
-    latestRun!.reviews.every((r) => r.outcome === "approved");
+export function computePipelineSteps(detail: TaskDetail): PipelineStep[] {
+  const raw = (detail.rawPhase ?? "").trim().toLowerCase();
+  const stageLower = (detail.stage ?? "").trim().toLowerCase();
+  const sortedRuns = [...detail.gateRuns].sort((a, b) => b.round - a.round);
+  const latestRun = sortedRuns[0];
 
-  let activeIndex = 1; // default Build
-  if (visualState === "done") {
-    activeIndex = 5; // all passed
-  } else if (visualState === "merging") {
-    activeIndex = 4;
-  } else if (visualState === "gating" || visualState === "needs-you") {
-    activeIndex = allChecksPassed ? 3 : 2;
-  } else if (visualState === "shaping" || visualState === "drafting" || visualState === "queued") {
-    activeIndex = 0;
-  } else {
-    activeIndex = 1;
-  }
+  const hasChecks = (latestRun?.checks.length ?? 0) > 0;
+  const hasReviews = (latestRun?.reviews.length ?? 0) > 0;
+  const checksPassed = hasChecks && latestRun!.checks.every((c) => c.outcome === "passed");
+  const checksFailed = hasChecks && latestRun!.checks.some((c) => c.outcome === "failed");
+  const reviewApproved = hasReviews && latestRun!.reviews.every((r) => r.outcome === "approved");
+  const reviewFailed = hasReviews && latestRun!.reviews.some((r) => r.outcome === "changes_requested");
 
-  const baseLabels = [
-    { id: "shaping", label: "Shaping" },
-    { id: "build", label: "Build" },
-    { id: "checks", label: "Checks" },
-    { id: "review", label: "Review" },
-    { id: "merge", label: "Merge" },
+  const makeSteps = (
+    shaping: StepStatus,
+    build: StepStatus,
+    checks: StepStatus,
+    review: StepStatus,
+    merge: StepStatus,
+  ): PipelineStep[] => [
+    { id: "shaping", label: "Shaping", status: shaping },
+    { id: "build", label: "Build", status: build },
+    { id: "checks", label: "Checks", status: checks },
+    { id: "review", label: "Review", status: review },
+    { id: "merge", label: "Merge", status: merge },
   ];
 
-  return baseLabels.map((step, idx): PipelineStep => {
-    if (visualState === "cancelled") {
-      return { ...step, status: idx === 0 ? "failed" : "upcoming" };
+  if (detail.phase === "done") {
+    return makeSteps("passed", "passed", "passed", "passed", "passed");
+  }
+
+  if (detail.phase === "cancelled") {
+    if (!latestRun) {
+      return makeSteps("upcoming", "upcoming", "upcoming", "upcoming", "upcoming");
     }
-    if (idx < activeIndex) {
-      if (idx === 2 && hasFailedChecks) return { ...step, status: "failed" };
-      if (idx === 3 && hasFailedReview && !reviewApproved) return { ...step, status: "failed" };
-      return { ...step, status: "passed" };
+    const checkStatus: StepStatus = hasChecks
+      ? checksFailed
+        ? "failed"
+        : checksPassed
+          ? "passed"
+          : "upcoming"
+      : hasReviews
+        ? "passed"
+        : "upcoming";
+    const reviewStatus: StepStatus = hasReviews
+      ? reviewFailed
+        ? "failed"
+        : reviewApproved
+          ? "passed"
+          : "upcoming"
+      : "upcoming";
+    return makeSteps("passed", "passed", checkStatus, reviewStatus, "upcoming");
+  }
+
+  // Shaping or drafting phase (independent of open human cards)
+  if (
+    raw === "shaping" ||
+    raw === "drafting" ||
+    (detail.phase === "queued" && (stageLower.includes("shap") || stageLower === "draft"))
+  ) {
+    return makeSteps("active", "upcoming", "upcoming", "upcoming", "upcoming");
+  }
+
+  // Queued waiting to start build
+  if (detail.phase === "queued") {
+    return makeSteps("passed", "upcoming", "upcoming", "upcoming", "upcoming");
+  }
+
+  // Merging phase
+  if (
+    raw === "merging" ||
+    ((detail.phase === "running" || detail.phase === "active") && stageLower.includes("merg"))
+  ) {
+    return makeSteps("passed", "passed", "passed", "passed", "active");
+  }
+
+  // Gating / review phase
+  const isGating =
+    raw === "gating" ||
+    detail.phase === "review" ||
+    ((detail.phase === "running" || detail.phase === "active") &&
+      raw !== "building" &&
+      raw !== "working" &&
+      raw !== "acting" &&
+      (stageLower.includes("verif") || stageLower.includes("review") || stageLower.includes("gate")));
+
+  if (isGating) {
+    let checkStatus: StepStatus;
+    if (hasChecks) {
+      checkStatus = checksFailed ? "failed" : checksPassed ? "passed" : "active";
+    } else if (hasReviews) {
+      // Review-only gate: checks stage is not blocking/active
+      checkStatus = "passed";
+    } else {
+      checkStatus = "active";
     }
-    if (idx === activeIndex) {
-      if (idx === 2 && hasFailedChecks) return { ...step, status: "failed" };
-      if (idx === 3 && hasFailedReview) return { ...step, status: "failed" };
-      return { ...step, status: "active" };
+
+    let reviewStatus: StepStatus;
+    if (hasReviews) {
+      if (reviewFailed) {
+        reviewStatus = "failed";
+      } else if (reviewApproved) {
+        reviewStatus = "passed";
+      } else if (checkStatus === "passed") {
+        reviewStatus = "active";
+      } else {
+        reviewStatus = "upcoming";
+      }
+    } else {
+      reviewStatus = checkStatus === "passed" ? "active" : "upcoming";
     }
-    return { ...step, status: "upcoming" };
-  });
+
+    return makeSteps("passed", "passed", checkStatus, reviewStatus, "upcoming");
+  }
+
+  // Building / working / active / paused mid-build
+  return makeSteps("passed", "active", "upcoming", "upcoming", "upcoming");
 }
 
 function normalizeRoleLabel(role: string): string {
@@ -176,9 +242,25 @@ export function TaskDashboard({
 
   const taskAgents = useMemo(() => {
     if (!detail) return [];
+    const liveById = new Map(allThreads.map((th) => [th.id, th]));
     const byId = new Map<string, ThreadSummary>();
     for (const thread of detail.threads) {
-      byId.set(thread.id, thread);
+      const live = liveById.get(thread.id);
+      if (live) {
+        // Merge live WebSocket updates from bootstrap cache into detail thread entries
+        byId.set(thread.id, {
+          ...thread,
+          status: live.status,
+          model: live.model || thread.model,
+          inputTokens: live.inputTokens || thread.inputTokens,
+          outputTokens: live.outputTokens || thread.outputTokens,
+          totalTokens: live.totalTokens || thread.totalTokens,
+          updatedAt: live.updatedAt > thread.updatedAt ? live.updatedAt : thread.updatedAt,
+          lastMessagePreview: live.lastMessagePreview ?? thread.lastMessagePreview,
+        });
+      } else {
+        byId.set(thread.id, thread);
+      }
     }
     for (const thread of allThreads) {
       if (
@@ -197,12 +279,18 @@ export function TaskDashboard({
   }, [detail, allThreads]);
 
   const relatedMap = useMemo(() => {
+    type RelatedDepEntry = {
+      key: string;
+      title: string;
+      task?: TaskSummary;
+      phase?: TaskPhase;
+    };
     if (!detail) {
       return {
         parent: null as TaskSummary | null,
         children: [] as TaskSummary[],
-        blockedBy: [] as Array<{ key: string; title: string; task?: TaskSummary }>,
-        unblocks: [] as Array<{ key: string; title: string; task?: TaskSummary }>,
+        blockedBy: [] as RelatedDepEntry[],
+        unblocks: [] as RelatedDepEntry[],
         siblings: [] as TaskSummary[],
       };
     }
@@ -213,12 +301,17 @@ export function TaskDashboard({
         ? detail.children
         : allTasks.filter((t) => t.parentKey === detail.key);
 
-    const blockedByMap = new Map<string, { key: string; title: string; task?: TaskSummary }>();
-    const unblocksMap = new Map<string, { key: string; title: string; task?: TaskSummary }>();
+    const blockedByMap = new Map<string, RelatedDepEntry>();
+    const unblocksMap = new Map<string, RelatedDepEntry>();
 
     for (const dep of detail.dependencies) {
       const target = taskByKey.get(dep.key);
-      const entry = { key: dep.key, title: target?.title ?? dep.title, task: target };
+      const entry: RelatedDepEntry = {
+        key: dep.key,
+        title: target?.title ?? dep.title,
+        task: target,
+        phase: target?.phase ?? dep.phase,
+      };
       if (dep.relation === "blocked_by") {
         blockedByMap.set(dep.key, entry);
       } else {
@@ -229,14 +322,24 @@ export function TaskDashboard({
     for (const depKey of detail.dependsOn ?? []) {
       if (!blockedByMap.has(depKey)) {
         const target = taskByKey.get(depKey);
-        blockedByMap.set(depKey, { key: depKey, title: target?.title ?? depKey, task: target });
+        blockedByMap.set(depKey, {
+          key: depKey,
+          title: target?.title ?? depKey,
+          task: target,
+          phase: target?.phase,
+        });
       }
     }
 
     for (const other of allTasks) {
       if (other.key !== detail.key && other.dependsOn?.includes(detail.key)) {
         if (!unblocksMap.has(other.key)) {
-          unblocksMap.set(other.key, { key: other.key, title: other.title, task: other });
+          unblocksMap.set(other.key, {
+            key: other.key,
+            title: other.title,
+            task: other,
+            phase: other.phase,
+          });
         }
       }
     }
@@ -429,7 +532,7 @@ export function TaskDashboard({
                 <button
                   key={thread.id}
                   type="button"
-                  onClick={() => onOpenThread(thread.id)}
+                  onClick={() => onOpenThread(thread.id, thread)}
                   aria-pressed={isSelected}
                   title={`${thread.title} · ${thread.model} · ${interactive ? "Click to talk" : "Read-only transcript"}`}
                   className={cn(
@@ -808,6 +911,7 @@ export function TaskDashboard({
                         taskKey={dep.key}
                         title={dep.title}
                         task={dep.task}
+                        phase={dep.phase}
                         onSelect={onSelectTask}
                       />
                     ))
@@ -846,6 +950,7 @@ export function TaskDashboard({
                         taskKey={dep.key}
                         title={dep.title}
                         task={dep.task}
+                        phase={dep.phase}
                         onSelect={onSelectTask}
                       />
                     ))
@@ -928,11 +1033,13 @@ function RelatedNodeCard({
   taskKey,
   title,
   task,
+  phase,
   onSelect,
 }: {
   taskKey: string;
   title: string;
   task?: TaskSummary;
+  phase?: TaskPhase;
   onSelect: (taskKey: string) => void;
 }) {
   return (
@@ -945,8 +1052,10 @@ function RelatedNodeCard({
         <span className="font-mono-code text-xs font-semibold text-[var(--text)]">{taskKey}</span>
         {task ? (
           <TaskStatusIndicator task={task} />
+        ) : phase ? (
+          <TaskStatusIndicator task={{ phase, paused: false }} />
         ) : (
-          <TaskStatusIndicator state="queued" />
+          <TaskStatusIndicator state="unknown" />
         )}
       </div>
       <span className="line-clamp-2 text-xs text-[var(--text-muted)]">{title}</span>

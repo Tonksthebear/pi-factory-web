@@ -100,8 +100,10 @@ export function Sidebar({
               return true;
             });
 
+            const visibleGoalKeys = new Set(goals.map((g) => g.key));
+            // Keep active children reachable even if their parent goal is completed or missing
             const standaloneTasks = activeProjectTasks.filter(
-              (t) => t.kind !== "goal" && !t.parentKey,
+              (t) => t.kind !== "goal" && (!t.parentKey || !visibleGoalKeys.has(t.parentKey)),
             );
 
             return (

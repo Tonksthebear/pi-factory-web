@@ -186,7 +186,7 @@ export interface GateRun {
 export interface TaskDependency {
   key: string;
   title: string;
-  phase: TaskPhase;
+  phase?: TaskPhase;
   relation: "blocks" | "blocked_by";
 }
 

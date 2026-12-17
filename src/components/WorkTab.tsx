@@ -35,12 +35,13 @@ export function WorkTab({
   const projectMap = new Map(projects.map((p) => [p.id, p.name]));
 
   const goals = tasks.filter((t) => t.kind === "goal");
+  const goalKeys = new Set(goals.map((g) => g.key));
   const childTasksByParent = new Map<string, TaskSummary[]>();
   const standaloneTasks: TaskSummary[] = [];
 
   for (const task of tasks) {
     if (task.kind === "goal") continue;
-    if (task.parentKey) {
+    if (task.parentKey && goalKeys.has(task.parentKey)) {
       const list = childTasksByParent.get(task.parentKey) ?? [];
       list.push(task);
       childTasksByParent.set(task.parentKey, list);
@@ -225,7 +226,6 @@ function TaskRow({
       )}
     >
       <div className="min-w-0 flex items-center gap-2">
-        <TaskStatusIndicator task={task} compact size={14} tooltipSuffix={`${task.key}: ${task.title}`} />
         <span className="font-mono-code text-xs font-medium text-[var(--text)] shrink-0">
           {task.key}
         </span>

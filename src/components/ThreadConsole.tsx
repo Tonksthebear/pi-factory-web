@@ -49,6 +49,7 @@ import { formatDurationMs, formatShortTime, formatTokens } from "../lib/format";
 import { cn } from "../lib/utils";
 import { CodeBlock } from "./CodeBlock";
 import { RichTranscriptText } from "./RichTranscriptText";
+import { isAgentInteractive } from "./StatusIndicator";
 import { threadStatusVariant } from "./statusHelpers";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
@@ -826,8 +827,10 @@ export function ThreadConsole({
     [draftKey],
   );
 
+  const canSend = Boolean(thread && isAgentInteractive(thread.status));
+
   const sendCurrentDraft = useCallback(async () => {
-    if (!thread || !draftKey) return;
+    if (!thread || !draftKey || !canSend) return;
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
 
@@ -896,7 +899,7 @@ export function ThreadConsole({
         return next;
       });
     }
-  }, [thread, draftKey, draft, sending, source, task, transcript?.entries, onSendMessage, opMutation]);
+  }, [thread, draftKey, canSend, draft, sending, source, task, transcript?.entries, onSendMessage, opMutation]);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -1219,45 +1222,54 @@ export function ThreadConsole({
         </div>
       )}
 
-      <form
-        onSubmit={handleFormSubmit}
-        className="border-t border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
-      >
-        <div className="flex items-end gap-2">
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={draft}
-            onChange={(e) => {
-              setHistoryCursor(-1);
-              setDraft(e.target.value);
-            }}
-            onKeyDown={handleComposerKeyDown}
-            placeholder={`Message ${thread.title}...`}
-            aria-label="Send message to thread"
-            className="min-h-[36px] max-h-[160px] flex-1 resize-none rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)] focus:outline-none"
-          />
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            disabled={!draft.trim() || sending}
-            className="shrink-0"
-          >
-            <IconSend size={13} />
-            Send
-          </Button>
+      {canSend ? (
+        <form
+          onSubmit={handleFormSubmit}
+          className="border-t border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
+        >
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={draft}
+              onChange={(e) => {
+                setHistoryCursor(-1);
+                setDraft(e.target.value);
+              }}
+              onKeyDown={handleComposerKeyDown}
+              placeholder={`Message ${thread.title}...`}
+              aria-label="Send message to thread"
+              className="min-h-[36px] max-h-[160px] flex-1 resize-none rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!draft.trim() || sending}
+              className="shrink-0"
+            >
+              <IconSend size={13} />
+              Send
+            </Button>
+          </div>
+          <div className="flex items-center justify-between text-[10px] text-[var(--text-subtle)]">
+            <span>Enter to send · Shift+Enter newline · ↑/↓ history</span>
+            <span
+              data-testid="composer-route-badge"
+              className="font-mono-code rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[var(--text-muted)]"
+            >
+              {composerRoute}
+            </span>
+          </div>
+        </form>
+      ) : (
+        <div
+          role="status"
+          className="border-t border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2.5 text-center text-xs text-[var(--text-muted)]"
+        >
+          This agent session is retired. Transcript is read-only.
         </div>
-        <div className="flex items-center justify-between text-[10px] text-[var(--text-subtle)]">
-          <span>Enter to send · Shift+Enter newline · ↑/↓ history</span>
-          <span
-            data-testid="composer-route-badge"
-            className="font-mono-code rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[var(--text-muted)]"
-          >
-            {composerRoute}
-          </span>
-        </div>
-      </form>
+      )}
 
       <ModalDialog
         open={cardDialogOpen}

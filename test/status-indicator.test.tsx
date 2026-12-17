@@ -23,6 +23,7 @@ describe("StatusIndicator", () => {
     { state: "drafting", label: "Draft", expectedAnim: null },
     { state: "done", label: "Done", expectedAnim: null },
     { state: "cancelled", label: "Cancelled", expectedAnim: null },
+    { state: "unknown", label: "Unknown", expectedAnim: null },
   ];
 
   it.each(cases)(
@@ -61,19 +62,40 @@ describe("StatusIndicator", () => {
     expect(resolveTaskVisualState({ phase: "queued", rawPhase: "drafting", paused: false })).toBe("drafting");
     expect(resolveTaskVisualState({ phase: "done", paused: false })).toBe("done");
     expect(resolveTaskVisualState({ phase: "cancelled", paused: false })).toBe("cancelled");
+    // Explicit phase takes precedence over stage label
+    expect(resolveTaskVisualState({ phase: "queued", stage: "Build", paused: false })).toBe("queued");
+    expect(
+      resolveTaskVisualState({
+        phase: "running",
+        rawPhase: "working",
+        stage: "Review",
+        paused: false,
+      }),
+    ).toBe("building");
   });
 
-  it("renders AgentStatusIndicator labels and animations for live vs retired agents", () => {
+  it("renders AgentStatusIndicator with distinct SVG icons and animations for each agent state", () => {
     const { rerender, container } = render(<AgentStatusIndicator status="running" />);
     expect(screen.getByLabelText("Agent status: Active")).toHaveTextContent("Active");
-    expect(container.querySelector(".pfw-anim-pulse")).not.toBeNull();
+    expect(container.querySelector("svg.pfw-anim-spin")).not.toBeNull();
+    const activeIconClass = container.querySelector("svg")?.getAttribute("class") ?? "";
 
     rerender(<AgentStatusIndicator status="waiting" />);
     expect(screen.getByLabelText("Agent status: Waiting")).toHaveTextContent("Waiting");
-    expect(container.querySelector(".pfw-anim-pulse")).not.toBeNull();
+    expect(container.querySelector("svg.pfw-anim-pulse")).not.toBeNull();
+    const waitingIconClass = container.querySelector("svg")?.getAttribute("class") ?? "";
+    expect(waitingIconClass).not.toBe(activeIconClass);
+
+    rerender(<AgentStatusIndicator status="idle" />);
+    expect(screen.getByLabelText("Agent status: Idle")).toHaveTextContent("Idle");
+    expect(container.querySelector("svg")?.getAttribute("class") ?? "").not.toMatch(/pfw-anim-/);
 
     rerender(<AgentStatusIndicator status="completed" />);
     expect(screen.getByLabelText("Agent status: Retired")).toHaveTextContent("Retired");
-    expect(container.querySelector(".pfw-anim-pulse")).toBeNull();
+    expect(container.querySelector("svg")?.getAttribute("class") ?? "").not.toMatch(/pfw-anim-/);
+
+    rerender(<AgentStatusIndicator status="error" />);
+    expect(screen.getByLabelText("Agent status: Error")).toHaveTextContent("Error");
+    expect(container.querySelector("svg")?.getAttribute("class") ?? "").not.toMatch(/pfw-anim-/);
   });
 });

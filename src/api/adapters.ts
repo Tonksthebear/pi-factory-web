@@ -267,14 +267,11 @@ export function adaptTask(raw: unknown): TaskSummary {
       ? rawPriority
       : undefined;
 
-  const rawDependsOn = parseJsonArray(rec.depends_on_json ?? rec.dependsOn ?? rec.depends_on);
-  const dependsOn = rawDependsOn
-    .map((item) => {
-      if (typeof item === "string") return item.trim();
-      if (item && typeof item === "object") return asString(asRecord(item).key).trim();
-      return "";
-    })
-    .filter(Boolean);
+  const dependsOn = adaptDependenciesFromJson(
+    rec.depends_on_json ?? rec.dependsOn ?? rec.depends_on,
+  )
+    .filter((dep) => dep.relation === "blocked_by")
+    .map((dep) => dep.key);
 
   return {
     key: asString(rec.key),
@@ -720,7 +717,7 @@ function adaptDependenciesFromJson(dependsOnJson: unknown): TaskDependency[] {
         return {
           key: item.trim(),
           title: item.trim(),
-          phase: "queued",
+          phase: undefined,
           relation: "blocked_by",
         };
       }
@@ -731,7 +728,7 @@ function adaptDependenciesFromJson(dependsOnJson: unknown): TaskDependency[] {
         return {
           key,
           title: asString(rec.title, key),
-          phase: normalizePhase(rec.phase),
+          phase: rec.phase !== undefined ? normalizePhase(rec.phase) : undefined,
           relation: rec.relation === "blocks" ? "blocks" : "blocked_by",
         };
       }
