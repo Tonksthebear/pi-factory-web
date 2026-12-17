@@ -49,6 +49,7 @@ import { formatDurationMs, formatShortTime, formatTokens } from "../lib/format";
 import { cn } from "../lib/utils";
 import { CodeBlock } from "./CodeBlock";
 import { RichTranscriptText } from "./RichTranscriptText";
+import { isAgentInteractive } from "./StatusIndicator";
 import { threadStatusVariant } from "./statusHelpers";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
@@ -217,6 +218,7 @@ export interface ThreadConsoleProps {
   source?: DataSource;
   showBackButton?: boolean;
   zoomed?: boolean;
+  focusRequestKey?: number;
   onToggleZoom?: () => void;
   onClose?: () => void;
   onOpenTask: (taskKey: string) => void;
@@ -428,6 +430,7 @@ export function ThreadConsole({
   source,
   showBackButton = false,
   zoomed: controlledZoomed,
+  focusRequestKey = 0,
   onToggleZoom,
   onClose,
   onOpenTask,
@@ -471,7 +474,11 @@ export function ThreadConsole({
   const [swapReason, setSwapReason] = useState("Operator requested model swap");
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const consoleRef = useRef<HTMLElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastHandledFocusKeyRef = useRef(0);
+  const composerHasFocusRef = useRef(false);
+  const prevCanSendRef = useRef(false);
   const prevCommittedCountRef = useRef(0);
   const autoFollowRef = useRef(autoFollow);
   autoFollowRef.current = autoFollow;
@@ -707,6 +714,30 @@ export function ThreadConsole({
   }, [draft, threadId]);
 
   const effectiveStatus: ThreadStatus = transcript?.status ?? thread?.status ?? "idle";
+  const effectiveRetired = Boolean(transcript?.retired || thread?.retired);
+  const canSend = Boolean(thread && isAgentInteractive(effectiveStatus, effectiveRetired));
+
+  // Handle each explicit focus request once without re-triggering when canSend changes
+  useEffect(() => {
+    if (focusRequestKey <= 0 || !threadId) return;
+    if (lastHandledFocusKeyRef.current === focusRequestKey) return;
+    lastHandledFocusKeyRef.current = focusRequestKey;
+    if (canSend && textareaRef.current) {
+      textareaRef.current.focus();
+    } else if (consoleRef.current) {
+      consoleRef.current.focus();
+    }
+  }, [focusRequestKey, threadId]);
+
+  // Recover focus into the console on retirement ONLY if the composer held focus
+  useEffect(() => {
+    const wasInteractive = prevCanSendRef.current;
+    prevCanSendRef.current = canSend;
+    if (wasInteractive && !canSend && composerHasFocusRef.current) {
+      composerHasFocusRef.current = false;
+      consoleRef.current?.focus();
+    }
+  }, [canSend]);
   const effectiveModel =
     transcript?.model && transcript.model !== "unknown"
       ? transcript.model
@@ -827,7 +858,7 @@ export function ThreadConsole({
   );
 
   const sendCurrentDraft = useCallback(async () => {
-    if (!thread || !draftKey) return;
+    if (!thread || !draftKey || !canSend) return;
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
 
@@ -896,7 +927,7 @@ export function ThreadConsole({
         return next;
       });
     }
-  }, [thread, draftKey, draft, sending, source, task, transcript?.entries, onSendMessage, opMutation]);
+  }, [thread, draftKey, canSend, draft, sending, source, task, transcript?.entries, onSendMessage, opMutation]);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -1026,10 +1057,12 @@ export function ThreadConsole({
 
   return (
     <aside
+      ref={consoleRef}
+      tabIndex={-1}
       aria-label={`Thread ${thread.title}`}
       data-zoomed={zoomed ? "true" : "false"}
       className={cn(
-        "flex h-full flex-col bg-[var(--surface)] text-[var(--text)]",
+        "flex h-full flex-col bg-[var(--surface)] text-[var(--text)] focus:outline-none",
         zoomed && "fixed inset-0 z-40 shadow-[var(--shadow-lg)]",
       )}
     >
@@ -1219,45 +1252,60 @@ export function ThreadConsole({
         </div>
       )}
 
-      <form
-        onSubmit={handleFormSubmit}
-        className="border-t border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
-      >
-        <div className="flex items-end gap-2">
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={draft}
-            onChange={(e) => {
-              setHistoryCursor(-1);
-              setDraft(e.target.value);
-            }}
-            onKeyDown={handleComposerKeyDown}
-            placeholder={`Message ${thread.title}...`}
-            aria-label="Send message to thread"
-            className="min-h-[36px] max-h-[160px] flex-1 resize-none rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)] focus:outline-none"
-          />
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            disabled={!draft.trim() || sending}
-            className="shrink-0"
-          >
-            <IconSend size={13} />
-            Send
-          </Button>
+      {canSend ? (
+        <form
+          onSubmit={handleFormSubmit}
+          className="border-t border-[var(--border)] bg-[var(--surface)] p-3 space-y-1.5"
+        >
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={draft}
+              onChange={(e) => {
+                setHistoryCursor(-1);
+                setDraft(e.target.value);
+              }}
+              onFocus={() => {
+                composerHasFocusRef.current = true;
+              }}
+              onBlur={() => {
+                composerHasFocusRef.current = false;
+              }}
+              onKeyDown={handleComposerKeyDown}
+              placeholder={`Message ${thread.title}...`}
+              aria-label="Send message to thread"
+              className="min-h-[36px] max-h-[160px] flex-1 resize-none rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text)] placeholder:text-[var(--text-subtle)] focus:border-[var(--accent)] focus:outline-none"
+            />
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!draft.trim() || sending}
+              className="shrink-0"
+            >
+              <IconSend size={13} />
+              Send
+            </Button>
+          </div>
+          <div className="flex items-center justify-between text-[10px] text-[var(--text-subtle)]">
+            <span>Enter to send · Shift+Enter newline · ↑/↓ history</span>
+            <span
+              data-testid="composer-route-badge"
+              className="font-mono-code rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[var(--text-muted)]"
+            >
+              {composerRoute}
+            </span>
+          </div>
+        </form>
+      ) : (
+        <div
+          role="status"
+          className="border-t border-[var(--border)] bg-[var(--surface-muted)]/60 px-3 py-2.5 text-center text-xs text-[var(--text-muted)]"
+        >
+          This agent session is retired. Transcript is read-only.
         </div>
-        <div className="flex items-center justify-between text-[10px] text-[var(--text-subtle)]">
-          <span>Enter to send · Shift+Enter newline · ↑/↓ history</span>
-          <span
-            data-testid="composer-route-badge"
-            className="font-mono-code rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[var(--text-muted)]"
-          >
-            {composerRoute}
-          </span>
-        </div>
-      </form>
+      )}
 
       <ModalDialog
         open={cardDialogOpen}

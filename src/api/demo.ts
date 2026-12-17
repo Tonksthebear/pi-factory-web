@@ -1,3 +1,4 @@
+import { applyHeavyDemoPreset } from "./demoHeavy";
 import {
   isPersonHeldCard,
   type BootstrapResponse,
@@ -21,7 +22,9 @@ import {
   type ThreadTranscript,
 } from "./types";
 
-interface DemoState {
+export type DemoPreset = "default" | "heavy";
+
+export interface DemoState {
   projects: ProjectSummary[];
   tasks: TaskSummary[];
   openCards: CardItem[];
@@ -109,6 +112,7 @@ function createInitialDemoState(): DemoState {
       title: "Persist signed webhook payloads with idempotency keys",
       kind: "task",
       phase: "done",
+      rawPhase: "done",
       stage: "merged",
       pipeline: "standard",
       paused: false,
@@ -125,12 +129,15 @@ function createInitialDemoState(): DemoState {
       title: "Add exponential backoff worker for failed webhook deliveries",
       kind: "task",
       phase: "running",
+      rawPhase: "gating",
       stage: "verify",
       pipeline: "standard",
       paused: false,
       parentKey: "ACME-10",
+      dependsOn: ["ACME-11"],
       openCardCount: 1,
       activeThreadId: "thr-acme-12-build",
+      orchestratorThreadId: "thr-acme-12-orch",
       branch: "factory/acme-12-backoff-worker",
       priority: "high",
       createdAt: "2026-12-17T16:50:00.000Z",
@@ -142,10 +149,12 @@ function createInitialDemoState(): DemoState {
       title: "Expose dead-letter replay endpoint for operators",
       kind: "task",
       phase: "queued",
+      rawPhase: "queued",
       stage: "queued",
       pipeline: "standard",
       paused: false,
       parentKey: "ACME-10",
+      dependsOn: ["ACME-12"],
       openCardCount: 0,
       priority: "normal",
       createdAt: "2026-12-17T17:00:00.000Z",
@@ -157,6 +166,7 @@ function createInitialDemoState(): DemoState {
       title: "Offline-first invoice archive experience",
       kind: "goal",
       phase: "active",
+      rawPhase: "building",
       stage: "build",
       pipeline: "frontend",
       paused: false,
@@ -172,6 +182,7 @@ function createInitialDemoState(): DemoState {
       title: "Build printable invoice detail sheet with keyboard shortcuts",
       kind: "task",
       phase: "running",
+      rawPhase: "building",
       stage: "build",
       pipeline: "frontend",
       paused: false,
@@ -189,10 +200,12 @@ function createInitialDemoState(): DemoState {
       title: "Cache last 30 invoices in IndexedDB for offline review",
       kind: "task",
       phase: "paused",
+      rawPhase: "paused",
       stage: "plan",
       pipeline: "frontend",
       paused: true,
       parentKey: "NSTAR-1",
+      dependsOn: ["NSTAR-2"],
       openCardCount: 0,
       priority: "low",
       createdAt: "2026-12-17T16:30:00.000Z",
@@ -202,8 +215,9 @@ function createInitialDemoState(): DemoState {
       key: "LDG-7",
       projectId: "proj-ledger",
       title: "Export reconciled CSV totals with strict UTF-8 BOM option",
-      kind: "ticket",
+      kind: "task",
       phase: "done",
+      rawPhase: "done",
       stage: "merged",
       pipeline: "quick",
       paused: false,
@@ -317,6 +331,21 @@ function createInitialDemoState(): DemoState {
 
   const threads: ThreadSummary[] = [
     {
+      id: "thr-acme-12-orch",
+      projectId: "proj-acme",
+      taskKey: "ACME-12",
+      title: "ACME-12 Orchestrator",
+      role: "orchestrator",
+      model: "claude-sonnet-4",
+      status: "idle",
+      inputTokens: 12400,
+      outputTokens: 1840,
+      totalTokens: 14240,
+      startedAt: "2026-12-17T16:50:00.000Z",
+      updatedAt: "2026-12-17T18:24:00.000Z",
+      lastMessagePreview: "Shaped acceptance criteria and coordinating round 2 verification.",
+    },
+    {
       id: "thr-acme-12-build",
       projectId: "proj-acme",
       taskKey: "ACME-12",
@@ -353,7 +382,7 @@ function createInitialDemoState(): DemoState {
       title: "ACME-12 Reviewer",
       role: "reviewer",
       model: "gpt-5",
-      status: "idle",
+      status: "completed",
       inputTokens: 19800,
       outputTokens: 2150,
       totalTokens: 21950,
@@ -744,7 +773,7 @@ function createInitialDemoState(): DemoState {
       title: "ACME-12 Reviewer",
       role: "reviewer",
       model: "gpt-5",
-      status: "idle",
+      status: "completed",
       taskKey: "ACME-12",
       source: "demo",
       live: false,
@@ -756,6 +785,26 @@ function createInitialDemoState(): DemoState {
           author: "Reviewer",
           content: "Round 1 review complete. Requested explicit upper-cap backoff test and lease recovery coverage.",
           tokenCount: 510,
+        },
+      ],
+    },
+    "thr-acme-12-orch": {
+      threadId: "thr-acme-12-orch",
+      title: "ACME-12 Orchestrator",
+      role: "orchestrator",
+      model: "claude-sonnet-4",
+      status: "idle",
+      taskKey: "ACME-12",
+      source: "demo",
+      live: true,
+      entries: [
+        {
+          id: "o-1",
+          timestamp: "2026-12-17T16:51:00.000Z",
+          kind: "assistant",
+          author: "Orchestrator",
+          content: "Shaped ACME-12 with 3 acceptance criteria and handed off to the Builder on branch factory/acme-12-backoff-worker.",
+          tokenCount: 320,
         },
       ],
     },
@@ -799,14 +848,20 @@ function createInitialDemoState(): DemoState {
 }
 
 export class DemoFactoryStore {
+  private readonly preset: DemoPreset;
   private state: DemoState;
 
-  constructor() {
-    this.state = createInitialDemoState();
+  constructor(preset: DemoPreset = "default") {
+    this.preset = preset;
+    this.state =
+      preset === "heavy" ? applyHeavyDemoPreset(createInitialDemoState()) : createInitialDemoState();
   }
 
   reset(): void {
-    this.state = createInitialDemoState();
+    this.state =
+      this.preset === "heavy"
+        ? applyHeavyDemoPreset(createInitialDemoState())
+        : createInitialDemoState();
   }
 
   getBootstrap(): BootstrapResponse {
@@ -969,23 +1024,33 @@ export class DemoFactoryStore {
       this.state.nextTaskNumber[project.id] = nextNum + 1;
       const key = `${project.keyPrefix}-${nextNum}`;
 
-      const title = (payload as CreateTaskPayload | CreateTicketPayload).title.trim();
-      const brief = isTicket
+      const rawBrief = isTicket
         ? (payload as CreateTicketPayload).request.trim()
         : (payload as CreateTaskPayload).brief.trim();
+      const rawTitle = (payload as CreateTaskPayload | CreateTicketPayload).title?.trim() ?? "";
+      const derivedTitle =
+        rawTitle ||
+        rawBrief
+          .split(/\r?\n/)[0]!
+          .trim()
+          .slice(0, 72);
       const pipeline = isTicket
-        ? "quick"
+        ? "standard"
         : (payload as CreateTaskPayload).pipeline || "standard";
       const parentKey = isTicket ? undefined : (payload as CreateTaskPayload).parentKey || undefined;
-      const kind = isTicket ? "ticket" : (payload as CreateTaskPayload).kind ?? "task";
+      const isDraft = !isTicket && (payload as CreateTaskPayload).start === false;
+      const proofs = !isTicket && Array.isArray((payload as CreateTaskPayload).proof)
+        ? ((payload as CreateTaskPayload).proof as string[]).map((p) => p.trim()).filter(Boolean)
+        : [];
 
       const newTask: TaskSummary = {
         key,
         projectId: project.id,
-        title,
-        kind,
+        title: derivedTitle,
+        kind: !isTicket ? (payload as CreateTaskPayload).kind ?? "task" : "task",
         phase: "queued",
-        stage: "queued",
+        rawPhase: isTicket ? "shaping" : isDraft ? "drafting" : "queued",
+        stage: isTicket ? "shaping" : isDraft ? "draft" : "queued",
         pipeline,
         paused: false,
         parentKey,
@@ -1004,16 +1069,20 @@ export class DemoFactoryStore {
       }
 
       this.state.taskDetails[key] = {
-        brief,
-        request: isTicket ? brief : undefined,
-        acceptanceCriteria: [],
+        brief: rawBrief,
+        request: isTicket ? rawBrief : undefined,
+        acceptanceCriteria: proofs.map((text, idx) => ({
+          number: idx + 1,
+          text,
+          status: "pending" as const,
+        })),
         gateRuns: [],
         dependencies: [],
         recentEvents: [
           {
             id: `ev-create-${Date.now()}`,
             type: "task_created",
-            summary: `Created ${kind} ${key}: ${title}`,
+            summary: `Created task ${key}: ${derivedTitle}`,
             taskKey: key,
             projectId: project.id,
             createdAt: now,

@@ -1,9 +1,9 @@
 import {
+  IconCheck,
   IconCommand,
   IconMoon,
   IconPlus,
   IconSun,
-  IconTicket,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
@@ -25,16 +25,16 @@ import { useIsDesktop } from "../lib/media";
 import { useTheme } from "../lib/theme";
 import { AgentsTab } from "./AgentsTab";
 import { CommandPalette } from "./CommandPalette";
-import { CreateItemDialog, type CreateDialogMode } from "./CreateItemDialog";
+import { CreateItemDialog } from "./CreateItemDialog";
 import { MobileNav, type MobileTab } from "./MobileNav";
 import { Sidebar } from "./Sidebar";
 import { isRunningTask, type WorkFilter } from "./statusHelpers";
+import { TaskDashboard } from "./TaskDashboard";
 import {
   buildComposerPayload,
   ThreadConsole,
   type ComposerRoute,
 } from "./ThreadConsole";
-import { TicketDetailView } from "./TicketDetailView";
 import { TodayTab } from "./TodayTab";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
@@ -77,9 +77,11 @@ export function Workspace() {
   const [workFilter, setWorkFilter] = useState<WorkFilter>("active");
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThreadFallback, setSelectedThreadFallback] = useState<ThreadSummary | null>(null);
+  const [threadFocusRequestKey, setThreadFocusRequestKey] = useState(0);
   const [consoleZoomed, setConsoleZoomed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [createMode, setCreateMode] = useState<CreateDialogMode>(null);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [busyCardIds, setBusyCardIds] = useState<Record<string, boolean>>({});
   const busyCardIdsRef = useRef<Record<string, boolean>>({});
 
@@ -157,10 +159,24 @@ export function Workspace() {
     [filteredTasks],
   );
 
-  const selectedThread = useMemo(
-    () => allThreads.find((th) => th.id === selectedThreadId) ?? null,
-    [allThreads, selectedThreadId],
-  );
+  const selectedThread = useMemo(() => {
+    if (!selectedThreadId) return null;
+    const live = allThreads.find((th) => th.id === selectedThreadId) ?? null;
+    const fallback =
+      selectedThreadFallback?.id === selectedThreadId ? selectedThreadFallback : null;
+    if (live && fallback) {
+      const retired = Boolean(live.retired || fallback.retired) || undefined;
+      return {
+        ...fallback,
+        ...live,
+        status: retired ? "completed" : live.status,
+        retired,
+        taskKey: live.taskKey ?? fallback.taskKey,
+        role: live.role || fallback.role,
+      };
+    }
+    return live ?? fallback;
+  }, [allThreads, selectedThreadId, selectedThreadFallback]);
 
   const selectedThreadTask = useMemo(
     () =>
@@ -189,8 +205,10 @@ export function Workspace() {
   );
 
   const handleOpenThread = useCallback(
-    (threadId: string) => {
+    (threadId: string, fallbackThread?: ThreadSummary) => {
       setSelectedThreadId(threadId);
+      setSelectedThreadFallback(fallbackThread ?? null);
+      setThreadFocusRequestKey((prev) => prev + 1);
       if (!isDesktop) {
         setMobileTab("threads");
       }
@@ -198,9 +216,19 @@ export function Workspace() {
     [isDesktop],
   );
 
+  const handleGoHome = useCallback(() => {
+    setSelectedProjectId(null);
+    setSelectedTaskKey(null);
+    setCenterTab("today");
+    if (!isDesktop) {
+      setMobileTab("today");
+    }
+  }, [isDesktop]);
+
   const handleSelectProject = useCallback(
     (projectId: string | null) => {
       setSelectedProjectId(projectId);
+      setSelectedTaskKey(null);
       if (!isDesktop && mobileTab === "projects") {
         setMobileTab("today");
       }
@@ -298,8 +326,10 @@ export function Workspace() {
       projectId: string;
       title: string;
       brief: string;
+      proof?: string[];
       pipeline?: string;
       parentKey?: string;
+      start?: boolean;
       source?: DataSource;
     }) => {
       const { source: boundSource, ...payload } = input;
@@ -322,7 +352,7 @@ export function Workspace() {
   );
 
   const handleCreateTicket = useCallback(
-    async (input: { projectId: string; title: string; request: string; source?: DataSource }) => {
+    async (input: { projectId: string; title?: string; request: string; source?: DataSource }) => {
       const { source: boundSource, ...payload } = input;
       try {
         const res = await opMutation.mutateAsync({
@@ -330,12 +360,12 @@ export function Workspace() {
           payload,
           source: boundSource ?? dataSource,
         });
-        toast.success(res.taskKey ? `Created ticket ${res.taskKey}` : "Ticket created");
+        toast.success(res.taskKey ? `Created task ${res.taskKey}` : "Task created");
         if (res.taskKey) {
           setSelectedTaskKey(res.taskKey);
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to create ticket");
+        toast.error(err instanceof Error ? err.message : "Failed to create task");
         throw err;
       }
     },
@@ -356,8 +386,18 @@ export function Workspace() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-lg font-semibold tracking-tight text-[var(--text)]">
-              {heroHeading}
+            <h1 className="flex items-center gap-2 text-lg font-semibold tracking-tight text-[var(--text)]">
+              {filteredCards.length === 0 && (
+                <span
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--success-soft)] text-[var(--success)]"
+                  aria-hidden="true"
+                >
+                  <IconCheck size={13} />
+                </span>
+              )}
+              <span className={filteredCards.length === 0 ? "text-[var(--success)]" : undefined}>
+                {heroHeading}
+              </span>
             </h1>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-muted)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-muted)]">
               <span
@@ -393,13 +433,9 @@ export function Workspace() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button variant="primary" size="sm" onClick={() => setCreateMode("task")}>
+          <Button variant="primary" size="sm" onClick={() => setCreateDialogOpen(true)}>
             <IconPlus size={14} />
             New task
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => setCreateMode("ticket")}>
-            <IconTicket size={14} />
-            New ticket
           </Button>
           <Button
             variant="outline"
@@ -444,9 +480,15 @@ export function Workspace() {
 
   const centerBody = selectedTaskKey ? (
     <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
-      <TicketDetailView
+      <TaskDashboard
         taskKey={selectedTaskKey}
+        projects={projects}
+        allTasks={allTasks}
+        allThreads={allThreads}
+        selectedThreadId={selectedThreadId}
         busyCardIds={busyCardIds}
+        onGoHome={handleGoHome}
+        onSelectProject={(projectId) => handleSelectProject(projectId)}
         onBack={() => setSelectedTaskKey(null)}
         onSelectTask={handleSelectTask}
         onOpenThread={handleOpenThread}
@@ -526,6 +568,7 @@ export function Workspace() {
               openCards={allCards}
               selectedProjectId={selectedProjectId}
               selectedTaskKey={selectedTaskKey}
+              onGoHome={handleGoHome}
               onSelectProject={handleSelectProject}
               onSelectTask={handleSelectTask}
             />
@@ -556,12 +599,14 @@ export function Workspace() {
               busyCardIds={busyCardIds}
               source={dataSource}
               zoomed={consoleZoomed}
+              focusRequestKey={threadFocusRequestKey}
               onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
               onClose={
                 selectedThread
                   ? () => {
                       setConsoleZoomed(false);
                       setSelectedThreadId(null);
+                      setSelectedThreadFallback(null);
                     }
                   : undefined
               }
@@ -580,9 +625,15 @@ export function Workspace() {
           <main className="flex-1 overflow-y-auto">
             {selectedTaskKey && (mobileTab === "today" || mobileTab === "work") ? (
               <div className="p-4">
-                <TicketDetailView
+                <TaskDashboard
                   taskKey={selectedTaskKey}
+                  projects={projects}
+                  allTasks={allTasks}
+                  allThreads={allThreads}
+                  selectedThreadId={selectedThreadId}
                   busyCardIds={busyCardIds}
+                  onGoHome={handleGoHome}
+                  onSelectProject={(projectId) => handleSelectProject(projectId)}
                   onBack={() => setSelectedTaskKey(null)}
                   onSelectTask={handleSelectTask}
                   onOpenThread={handleOpenThread}
@@ -623,10 +674,12 @@ export function Workspace() {
                   source={dataSource}
                   showBackButton
                   zoomed={consoleZoomed}
+                  focusRequestKey={threadFocusRequestKey}
                   onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
                   onClose={() => {
                     setConsoleZoomed(false);
                     setSelectedThreadId(null);
+                    setSelectedThreadFallback(null);
                   }}
                   onOpenTask={handleSelectTask}
                   onSendMessage={handleSendMessage}
@@ -652,6 +705,7 @@ export function Workspace() {
                 openCards={allCards}
                 selectedProjectId={selectedProjectId}
                 selectedTaskKey={selectedTaskKey}
+                onGoHome={handleGoHome}
                 onSelectProject={handleSelectProject}
                 onSelectTask={handleSelectTask}
               />
@@ -678,19 +732,18 @@ export function Workspace() {
         onSelectProject={handleSelectProject}
         onSelectTask={handleSelectTask}
         onSelectThread={handleOpenThread}
-        onNewTask={() => setCreateMode("task")}
-        onNewTicket={() => setCreateMode("ticket")}
+        onNewTask={() => setCreateDialogOpen(true)}
       />
 
       <CreateItemDialog
-        mode={createMode}
+        open={createDialogOpen}
         source={dataSource}
         projects={projects}
         pipelines={pipelines}
         goals={goals}
         defaultProjectId={selectedProjectId}
         submitting={opMutation.isPending}
-        onClose={() => setCreateMode(null)}
+        onClose={() => setCreateDialogOpen(false)}
         onCreateTask={handleCreateTask}
         onCreateTicket={handleCreateTicket}
       />

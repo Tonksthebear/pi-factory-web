@@ -1,6 +1,4 @@
 import {
-  IconActivity,
-  IconCheck,
   IconMessageCircle,
   IconRobot,
   IconTerminal2,
@@ -8,6 +6,7 @@ import {
 import type { CardItem, DelegateNote, ProjectSummary, TaskSummary } from "../api";
 import { formatShortTime } from "../lib/format";
 import { isRunningTask } from "./statusHelpers";
+import { TaskStatusIndicator } from "./StatusIndicator";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 
@@ -37,30 +36,18 @@ export function TodayTab({
 
   return (
     <div className="space-y-6">
-      <section aria-labelledby="needs-you-heading">
-        <div className="mb-2.5 flex items-center justify-between">
-          <h2
-            id="needs-you-heading"
-            className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]"
-          >
-            Needs you
-          </h2>
-          {cards.length > 0 && <Badge variant="warning">{cards.length} open</Badge>}
-        </div>
-
-        {cards.length === 0 ? (
-          <div className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--success-soft)] text-[var(--success)]">
-              <IconCheck size={16} />
-            </span>
-            <div>
-              <p className="text-sm font-medium text-[var(--text)]">All caught up</p>
-              <p className="text-xs text-[var(--text-muted)]">
-                No cards are waiting for your decision right now.
-              </p>
-            </div>
+      {cards.length > 0 && (
+        <section aria-labelledby="needs-you-heading">
+          <div className="mb-2.5 flex items-center justify-between">
+            <h2
+              id="needs-you-heading"
+              className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]"
+            >
+              Needs you
+            </h2>
+            <Badge variant="warning">{cards.length} open</Badge>
           </div>
-        ) : (
+
           <div className="space-y-3">
             {cards.map((card) => {
               const isBusy = Boolean(busyCardIds[card.id]);
@@ -137,25 +124,21 @@ export function TodayTab({
               );
             })}
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
-      <section aria-labelledby="from-delegates-heading">
-        <div className="mb-2.5 flex items-center justify-between">
-          <h2
-            id="from-delegates-heading"
-            className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]"
-          >
-            From delegates
-          </h2>
-          <span className="text-[11px] text-[var(--text-subtle)]">{delegateNotes.length}</span>
-        </div>
+      {delegateNotes.length > 0 && (
+        <section aria-labelledby="from-delegates-heading">
+          <div className="mb-2.5 flex items-center justify-between">
+            <h2
+              id="from-delegates-heading"
+              className="text-xs font-semibold uppercase tracking-wider text-[var(--text-subtle)]"
+            >
+              From delegates
+            </h2>
+            <span className="text-[11px] text-[var(--text-subtle)]">{delegateNotes.length}</span>
+          </div>
 
-        {delegateNotes.length === 0 ? (
-          <p className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-xs text-[var(--text-muted)]">
-            No delegate notes yet.
-          </p>
-        ) : (
           <div className="space-y-2">
             {delegateNotes.map((note) => (
               <div
@@ -187,8 +170,8 @@ export function TodayTab({
               </div>
             ))}
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
       <section aria-labelledby="running-now-heading">
         <div className="mb-2.5 flex items-center justify-between">
@@ -217,15 +200,11 @@ export function TodayTab({
                   onClick={() => onOpenTask(task.key)}
                   className="min-w-0 flex-1 text-left cursor-pointer"
                 >
-                  <div className="flex items-center gap-2">
-                    <IconActivity size={14} className="shrink-0 text-[var(--accent)]" />
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono-code text-xs font-semibold text-[var(--text)]">
                       {task.key}
                     </span>
-                    {task.stage && <Badge variant="accent">{task.stage}</Badge>}
-                    {task.openCardCount > 0 && (
-                      <Badge variant="warning">{task.openCardCount} card</Badge>
-                    )}
+                    <TaskStatusIndicator task={task} />
                   </div>
                   <p className="mt-1 truncate text-xs text-[var(--text-muted)]">{task.title}</p>
                 </button>

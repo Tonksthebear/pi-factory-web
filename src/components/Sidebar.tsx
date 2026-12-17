@@ -1,8 +1,19 @@
-import { IconFolder, IconGitBranch, IconRobot, IconStack2 } from "@tabler/icons-react";
+import {
+  IconFolder,
+  IconGitBranch,
+  IconHome,
+  IconRobot,
+  IconStack2,
+} from "@tabler/icons-react";
 import { isPersonHeldCard, type CardItem, type ProjectSummary, type TaskSummary } from "../api";
 import { formatElapsed } from "../lib/format";
 import { cn } from "../lib/utils";
-import { taskChipColorClass, taskChipGlyph } from "./statusHelpers";
+import {
+  getTaskStateMeta,
+  isCompletedPhase,
+  resolveTaskVisualState,
+  TaskStatusIndicator,
+} from "./StatusIndicator";
 import { Badge } from "./ui/Badge";
 
 export interface SidebarProps {
@@ -11,6 +22,7 @@ export interface SidebarProps {
   openCards: CardItem[];
   selectedProjectId: string | null;
   selectedTaskKey: string | null;
+  onGoHome: () => void;
   onSelectProject: (projectId: string | null) => void;
   onSelectTask: (taskKey: string) => void;
 }
@@ -21,11 +33,13 @@ export function Sidebar({
   openCards,
   selectedProjectId,
   selectedTaskKey,
+  onGoHome,
   onSelectProject,
   onSelectTask,
 }: SidebarProps) {
   const personCards = openCards.filter(isPersonHeldCard);
   const totalOpenCards = personCards.length;
+  const isHomeActive = selectedProjectId === null && selectedTaskKey === null;
 
   return (
     <aside
@@ -49,28 +63,47 @@ export function Sidebar({
       <div className="flex-1 overflow-y-auto p-2.5 space-y-3">
         <button
           type="button"
-          onClick={() => onSelectProject(null)}
+          onClick={onGoHome}
+          aria-current={isHomeActive ? "page" : undefined}
           className={cn(
-            "flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors cursor-pointer",
-            selectedProjectId === null
+            "flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs font-semibold transition-colors cursor-pointer",
+            isHomeActive
               ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-              : "text-[var(--text-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--text)]",
+              : "text-[var(--text)] hover:bg-[var(--surface-muted)]",
           )}
         >
-          <span>All projects</span>
-          <span className="text-[11px] opacity-80">{projects.length}</span>
+          <span className="flex items-center gap-2">
+            <IconHome size={15} className="shrink-0" aria-hidden="true" />
+            <span>Home</span>
+          </span>
+          <span className="text-[11px] font-normal opacity-80">
+            {projects.length} {projects.length === 1 ? "project" : "projects"}
+          </span>
         </button>
 
         <div className="space-y-2.5">
           {projects.map((project) => {
             const isSelected = selectedProjectId === project.id;
-            const projectTasks = tasks.filter((t) => t.projectId === project.id);
+            const allProjectTasks = tasks.filter((t) => t.projectId === project.id);
+            const activeProjectTasks = allProjectTasks.filter((t) => !isCompletedPhase(t.phase));
             const projectOpenCardCount = personCards.filter(
               (c) => c.projectId === project.id,
             ).length;
-            const goals = projectTasks.filter((t) => t.kind === "goal");
-            const standaloneTasks = projectTasks.filter(
-              (t) => t.kind !== "goal" && !t.parentKey,
+
+            // Hide completed goals AND goals whose child tasks are all done/cancelled
+            const goals = activeProjectTasks.filter((t) => {
+              if (t.kind !== "goal") return false;
+              const allChildren = allProjectTasks.filter((c) => c.parentKey === t.key);
+              if (allChildren.length > 0 && allChildren.every((c) => isCompletedPhase(c.phase))) {
+                return false;
+              }
+              return true;
+            });
+
+            const visibleGoalKeys = new Set(goals.map((g) => g.key));
+            // Keep active children reachable even if their parent goal is completed or missing
+            const standaloneTasks = activeProjectTasks.filter(
+              (t) => t.kind !== "goal" && (!t.parentKey || !visibleGoalKeys.has(t.parentKey)),
             );
 
             return (
@@ -119,12 +152,15 @@ export function Sidebar({
                 {(goals.length > 0 || standaloneTasks.length > 0) && (
                   <div className="mt-2 space-y-2 pl-1.5">
                     {goals.map((goal) => {
-                      const children = projectTasks.filter((t) => t.parentKey === goal.key);
+                      const children = activeProjectTasks.filter((t) => t.parentKey === goal.key);
+                      const goalState = resolveTaskVisualState(goal);
+                      const goalMeta = getTaskStateMeta(goalState);
                       return (
                         <div key={goal.key} className="space-y-1">
                           <button
                             type="button"
                             onClick={() => onSelectTask(goal.key)}
+                            title={`${goal.key}: ${goal.title} (${goalMeta.label})`}
                             className={cn(
                               "flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors cursor-pointer",
                               selectedTaskKey === goal.key
@@ -142,14 +178,14 @@ export function Sidebar({
                           {children.length > 0 && (
                             <div className="flex flex-wrap gap-1 pl-4">
                               {children.map((child) => {
-                                const glyph = taskChipGlyph(child.phase, child.paused);
-                                const glyphColor = taskChipColorClass(child.phase, child.paused);
+                                const stateMeta = getTaskStateMeta(resolveTaskVisualState(child));
                                 return (
                                   <button
                                     key={child.key}
                                     type="button"
                                     onClick={() => onSelectTask(child.key)}
-                                    title={`${child.key}: ${child.title}`}
+                                    title={`${child.key}: ${child.title} (${stateMeta.label})`}
+                                    aria-label={`${child.key} (${stateMeta.label}): ${child.title}`}
                                     className={cn(
                                       "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-mono-code transition-colors cursor-pointer",
                                       selectedTaskKey === child.key
@@ -157,9 +193,12 @@ export function Sidebar({
                                         : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text)]",
                                     )}
                                   >
-                                    <span className={glyphColor} aria-hidden="true">
-                                      {glyph}
-                                    </span>
+                                    <TaskStatusIndicator
+                                      task={child}
+                                      compact
+                                      size={12}
+                                      tooltipSuffix={`${child.key}: ${child.title}`}
+                                    />
                                     <span>{child.key}</span>
                                   </button>
                                 );
@@ -173,14 +212,14 @@ export function Sidebar({
                     {standaloneTasks.length > 0 && (
                       <div className="flex flex-wrap gap-1 pt-0.5">
                         {standaloneTasks.map((task) => {
-                          const glyph = taskChipGlyph(task.phase, task.paused);
-                          const glyphColor = taskChipColorClass(task.phase, task.paused);
+                          const stateMeta = getTaskStateMeta(resolveTaskVisualState(task));
                           return (
                             <button
                               key={task.key}
                               type="button"
                               onClick={() => onSelectTask(task.key)}
-                              title={`${task.key}: ${task.title}`}
+                              title={`${task.key}: ${task.title} (${stateMeta.label})`}
+                              aria-label={`${task.key} (${stateMeta.label}): ${task.title}`}
                               className={cn(
                                 "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-mono-code transition-colors cursor-pointer",
                                 selectedTaskKey === task.key
@@ -188,9 +227,12 @@ export function Sidebar({
                                   : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text)]",
                               )}
                             >
-                              <span className={glyphColor} aria-hidden="true">
-                                {glyph}
-                              </span>
+                              <TaskStatusIndicator
+                                task={task}
+                                compact
+                                size={12}
+                                tooltipSuffix={`${task.key}: ${task.title}`}
+                              />
                               <span>{task.key}</span>
                             </button>
                           );

@@ -48,11 +48,13 @@ export interface TaskSummary {
   title: string;
   kind: TaskKind;
   phase: TaskPhase;
+  rawPhase?: string;
   stage?: string;
   pipeline?: string;
   paused: boolean;
   parentKey?: string;
   childKeys?: string[];
+  dependsOn?: string[];
   openCardCount: number;
   activeThreadId?: string;
   orchestratorThreadId?: string;
@@ -108,6 +110,7 @@ export interface ThreadSummary {
   role: string;
   model: string;
   status: ThreadStatus;
+  retired?: boolean;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -184,7 +187,8 @@ export interface GateRun {
 export interface TaskDependency {
   key: string;
   title: string;
-  phase: TaskPhase;
+  phase?: TaskPhase;
+  rawPhase?: string;
   relation: "blocks" | "blocked_by";
 }
 
@@ -261,6 +265,7 @@ export interface ThreadTranscript {
   role: string;
   model: string;
   status: ThreadStatus;
+  retired?: boolean;
   taskKey?: string;
   live: boolean;
   liveState?: ThreadLiveState;
@@ -299,7 +304,7 @@ export interface CreateTaskPayload {
 
 export interface CreateTicketPayload {
   projectId: string;
-  title: string;
+  title?: string;
   request: string;
   [key: string]: unknown;
 }
@@ -409,6 +414,7 @@ export interface WsThreadUpdateFrame {
   threadId: string;
   taskKey?: string;
   status?: ThreadStatus;
+  retired?: boolean;
   live?: boolean;
   liveState?: ThreadLiveState;
   activeTool?: string;
