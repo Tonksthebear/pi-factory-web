@@ -647,12 +647,36 @@ function createInitialDemoState(): DemoState {
           content: "Started builder session for ACME-12 on branch factory/acme-12-backoff-worker.",
         },
         {
+          id: "m-1b",
+          timestamp: "2026-12-17T17:54:20.000Z",
+          kind: "thinking",
+          author: "Thinking",
+          summary: "Designed bounded exponential backoff schedule",
+          durationMs: 1420,
+          content:
+            "Need to cap exponential backoff at 15 minutes so webhook retries stay predictable while respecting atomic lease claims per delivery.",
+        },
+        {
           id: "m-2",
           timestamp: "2026-12-17T17:56:00.000Z",
           kind: "assistant",
           author: "Builder",
-          content: "I added the bounded exponential backoff schedule and atomic delivery lease claim. Next I will run the webhook test suite.",
+          content:
+            "I added the bounded exponential backoff schedule and atomic delivery lease claim. Next I will run the webhook test suite.\n\n```ts\nexport function nextBackoffMs(attempt: number): number {\n  return Math.min(60_000 * 2 ** attempt, 15 * 60_000);\n}\n```",
           tokenCount: 412,
+        },
+        {
+          id: "m-2b",
+          timestamp: "2026-12-17T17:56:40.000Z",
+          kind: "tool",
+          author: "Tool",
+          toolName: "edit_file",
+          summary: "Edited src/workers/webhookBackoff.ts",
+          status: "done",
+          durationMs: 84,
+          args: { path: "src/workers/webhookBackoff.ts" },
+          diff: "--- a/src/workers/webhookBackoff.ts\n+++ b/src/workers/webhookBackoff.ts\n@@ -12,4 +12,6 @@ export function computeRetryDelay(attempt: number): number {\n-  return 60_000 * 2 ** attempt;\n+  const raw = 60_000 * 2 ** attempt;\n+  return Math.min(raw, MAX_BACKOFF_MS);\n }",
+          content: "Updated computeRetryDelay to enforce MAX_BACKOFF_MS cap.",
         },
         {
           id: "m-3",
@@ -660,7 +684,11 @@ function createInitialDemoState(): DemoState {
           kind: "tool",
           author: "Tool",
           toolName: "run_command",
+          summary: "Ran npm test ✓",
           status: "done",
+          durationMs: 142,
+          args: { command: "npm test -- test/webhook-backoff.test.ts" },
+          output: "$ npm test -- test/webhook-backoff.test.ts\n✓ 6 passed (142ms)",
           content: "$ npm test -- test/webhook-backoff.test.ts\n✓ 6 passed (142ms)",
         },
         {
@@ -697,6 +725,17 @@ function createInitialDemoState(): DemoState {
           author: "Builder",
           content: "Implemented keyboard row navigation and print-specific CSS utilities. Waiting on your density preference.",
           tokenCount: 340,
+        },
+        {
+          id: "n-3",
+          timestamp: "2026-12-17T18:27:10.000Z",
+          kind: "tool",
+          author: "Tool",
+          toolName: "run_command",
+          summary: "Running npm test",
+          status: "running",
+          args: { command: "npm test -- test/invoice-print.test.tsx" },
+          content: "Executing print stylesheet media query suite...",
         },
       ],
     },
@@ -1018,7 +1057,7 @@ export class DemoFactoryStore {
       };
     }
 
-    if (name === "tell" || name === "steer") {
+    if (name === "tell" || name === "steer" || name === "message") {
       const p = payload as TellPayload & Partial<SteerOrMessagePayload>;
       const threadId = p.threadId;
       const text = p.text;
@@ -1048,6 +1087,68 @@ export class DemoFactoryStore {
         text: "Message delivered",
         threadId,
         message: "Message delivered",
+      };
+    }
+
+    if (name === "swap-thread") {
+      const p = payload as {
+        threadId?: string;
+        thread?: string;
+        taskKey?: string;
+        task?: string;
+        role?: string;
+        model?: string;
+        provider?: string;
+        reason?: string;
+      };
+      const targetThread = p.threadId ?? p.thread;
+      const targetTask = p.taskKey ?? p.task;
+      if (targetThread && targetTask) {
+        return {
+          ok: false,
+          op: name,
+          message: "Specify either task or thread for swap-thread, not both",
+        };
+      }
+      const validRoles = new Set(["worker", "respondent", "orchestrator", "delegate", "lead"]);
+      if (p.role && !validRoles.has(p.role)) {
+        return {
+          ok: false,
+          op: name,
+          message: `Unsupported swap-thread role: ${p.role}`,
+        };
+      }
+      const targetId =
+        targetThread ??
+        this.state.threads.find((th) => th.taskKey === targetTask)?.id;
+      if (!targetId || !p.model) {
+        return { ok: false, op: name, message: "Thread and model are required" };
+      }
+      this.state.threads = this.state.threads.map((th) =>
+        th.id === targetId ? { ...th, model: p.model!, updatedAt: now } : th,
+      );
+      const transcript = this.state.transcripts[targetId];
+      if (transcript) {
+        transcript.model = p.model;
+        transcript.entries = [
+          ...transcript.entries,
+          {
+            id: `m-swap-${Date.now()}`,
+            timestamp: now,
+            kind: "system",
+            author: "Factory",
+            content: `Swapped model to ${p.provider ? `${p.provider}/` : ""}${p.model}${p.reason ? ` (${p.reason})` : ""}.`,
+          },
+        ];
+      }
+      return {
+        ok: true,
+        op: name,
+        result: { threadId: targetId, model: p.model },
+        text: `Swapped thread to ${p.model}`,
+        threadId: targetId,
+        taskKey: targetTask,
+        message: `Swapped thread to ${p.model}`,
       };
     }
 

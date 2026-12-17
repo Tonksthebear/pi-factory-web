@@ -16,7 +16,7 @@ export interface TodayTabProps {
   delegateNotes: DelegateNote[];
   tasks: TaskSummary[];
   projects: ProjectSummary[];
-  busyCardId: string | null;
+  busyCardIds: Readonly<Record<string, boolean>>;
   onDecideCard: (card: CardItem, optionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenTask: (taskKey: string) => void;
@@ -27,7 +27,7 @@ export function TodayTab({
   delegateNotes,
   tasks,
   projects,
-  busyCardId,
+  busyCardIds,
   onDecideCard,
   onOpenThread,
   onOpenTask,
@@ -63,7 +63,7 @@ export function TodayTab({
         ) : (
           <div className="space-y-3">
             {cards.map((card) => {
-              const isBusy = busyCardId === card.id;
+              const isBusy = Boolean(busyCardIds[card.id]);
               return (
                 <article
                   key={card.id}

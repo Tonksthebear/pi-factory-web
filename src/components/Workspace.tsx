@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { toast } from "sonner";
 import {
+  FactoryRealtimeProvider,
   isPersonHeldCard,
   useBootstrap,
   useFactoryRealtime,
@@ -16,6 +17,8 @@ import {
   type CardItem,
   type ConnectionState,
   type DataSource,
+  type SwapThreadPayload,
+  type ThreadSummary,
   type WsFrame,
 } from "../api";
 import { useIsDesktop } from "../lib/media";
@@ -26,7 +29,11 @@ import { CreateItemDialog, type CreateDialogMode } from "./CreateItemDialog";
 import { MobileNav, type MobileTab } from "./MobileNav";
 import { Sidebar } from "./Sidebar";
 import { isRunningTask, type WorkFilter } from "./statusHelpers";
-import { ThreadPane } from "./ThreadPane";
+import {
+  buildComposerPayload,
+  ThreadConsole,
+  type ComposerRoute,
+} from "./ThreadConsole";
 import { TicketDetailView } from "./TicketDetailView";
 import { TodayTab } from "./TodayTab";
 import { Badge } from "./ui/Badge";
@@ -70,9 +77,11 @@ export function Workspace() {
   const [workFilter, setWorkFilter] = useState<WorkFilter>("active");
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [consoleZoomed, setConsoleZoomed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createMode, setCreateMode] = useState<CreateDialogMode>(null);
-  const [busyCardId, setBusyCardId] = useState<string | null>(null);
+  const [busyCardIds, setBusyCardIds] = useState<Record<string, boolean>>({});
+  const busyCardIdsRef = useRef<Record<string, boolean>>({});
 
   const handleWsFrame = useCallback((frame: WsFrame) => {
     if (frame.type !== "event") return;
@@ -89,7 +98,8 @@ export function Workspace() {
     }
   }, []);
 
-  const { connectionState, offlineFallback } = useFactoryRealtime(selectedThreadId, handleWsFrame);
+  const realtime = useFactoryRealtime(null, handleWsFrame);
+  const { connectionState, offlineFallback, subscriptionController } = realtime;
 
   const dataSource = data?.source;
   const projects = data?.projects ?? [];
@@ -152,6 +162,20 @@ export function Workspace() {
     [allThreads, selectedThreadId],
   );
 
+  const selectedThreadTask = useMemo(
+    () =>
+      selectedThread?.taskKey
+        ? (allTasks.find((t) => t.key === selectedThread.taskKey) ?? null)
+        : null,
+    [allTasks, selectedThread],
+  );
+
+  useEffect(() => {
+    if (!selectedThreadId) {
+      setConsoleZoomed(false);
+    }
+  }, [selectedThreadId]);
+
   const goals = useMemo(() => allTasks.filter((t) => t.kind === "goal"), [allTasks]);
 
   const handleSelectTask = useCallback(
@@ -185,19 +209,33 @@ export function Workspace() {
   );
 
   const handleDecideCard = useCallback(
-    async (card: CardItem, optionId: string) => {
-      setBusyCardId(card.id);
+    async (card: CardItem, optionId: string, note?: string): Promise<boolean> => {
+      if (busyCardIdsRef.current[card.id]) {
+        return false;
+      }
+      busyCardIdsRef.current = { ...busyCardIdsRef.current, [card.id]: true };
+      setBusyCardIds((prev) => ({ ...prev, [card.id]: true }));
       try {
         const res = await opMutation.mutateAsync({
           name: "decide",
-          payload: { cardId: card.id, optionId },
+          payload: note ? { cardId: card.id, optionId, note } : { cardId: card.id, optionId },
           source: dataSource,
         });
         toast.success(res.message ?? "Decision recorded");
+        return true;
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to record decision");
+        return false;
       } finally {
-        setBusyCardId(null);
+        const nextRef = { ...busyCardIdsRef.current };
+        delete nextRef[card.id];
+        busyCardIdsRef.current = nextRef;
+        setBusyCardIds((prev) => {
+          if (!prev[card.id]) return prev;
+          const next = { ...prev };
+          delete next[card.id];
+          return next;
+        });
       }
     },
     [dataSource, opMutation],
@@ -217,16 +255,38 @@ export function Workspace() {
   );
 
   const handleSendMessage = useCallback(
-    async (threadId: string, text: string, boundSource?: DataSource) => {
+    async (
+      route: ComposerRoute,
+      thread: ThreadSummary,
+      text: string,
+      boundSource?: DataSource,
+    ) => {
       try {
         await opMutation.mutateAsync({
-          name: "tell",
-          payload: { threadId, text },
+          name: route,
+          payload: buildComposerPayload(route, thread, text),
           source: boundSource ?? dataSource,
         });
         toast.success("Message sent");
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to send message");
+        throw err;
+      }
+    },
+    [dataSource, opMutation],
+  );
+
+  const handleSwapModel = useCallback(
+    async (payload: SwapThreadPayload, boundSource?: DataSource) => {
+      try {
+        await opMutation.mutateAsync({
+          name: "swap-thread",
+          payload,
+          source: boundSource ?? dataSource,
+        });
+        toast.success(`Swapped model to ${payload.model}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to swap model");
         throw err;
       }
     },
@@ -386,7 +446,7 @@ export function Workspace() {
     <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
       <TicketDetailView
         taskKey={selectedTaskKey}
-        busyCardId={busyCardId}
+        busyCardIds={busyCardIds}
         onBack={() => setSelectedTaskKey(null)}
         onSelectTask={handleSelectTask}
         onOpenThread={handleOpenThread}
@@ -424,7 +484,7 @@ export function Workspace() {
             delegateNotes={filteredNotes}
             tasks={filteredTasks}
             projects={projects}
-            busyCardId={busyCardId}
+            busyCardIds={busyCardIds}
             onDecideCard={handleDecideCard}
             onOpenThread={handleOpenThread}
             onOpenTask={handleSelectTask}
@@ -455,6 +515,7 @@ export function Workspace() {
   );
 
   return (
+    <FactoryRealtimeProvider value={subscriptionController}>
     <div className="h-full w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {isDesktop ? (
         <PanelGroup direction="horizontal" autoSaveId="pi-factory-3pane" className="h-full">
@@ -488,12 +549,27 @@ export function Workspace() {
           />
 
           <Panel defaultSize={28} minSize={18} maxSize={45} className="min-w-0">
-            <ThreadPane
+            <ThreadConsole
               thread={selectedThread}
+              task={selectedThreadTask}
+              openCards={allCards}
+              busyCardIds={busyCardIds}
               source={dataSource}
-              onClose={selectedThread ? () => setSelectedThreadId(null) : undefined}
+              zoomed={consoleZoomed}
+              onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
+              onClose={
+                selectedThread
+                  ? () => {
+                      setConsoleZoomed(false);
+                      setSelectedThreadId(null);
+                    }
+                  : undefined
+              }
               onOpenTask={handleSelectTask}
               onSendMessage={handleSendMessage}
+              onDecideCard={handleDecideCard}
+              onTogglePause={handleTogglePause}
+              onSwapModel={handleSwapModel}
             />
           </Panel>
         </PanelGroup>
@@ -506,7 +582,7 @@ export function Workspace() {
               <div className="p-4">
                 <TicketDetailView
                   taskKey={selectedTaskKey}
-                  busyCardId={busyCardId}
+                  busyCardIds={busyCardIds}
                   onBack={() => setSelectedTaskKey(null)}
                   onSelectTask={handleSelectTask}
                   onOpenThread={handleOpenThread}
@@ -521,7 +597,7 @@ export function Workspace() {
                   delegateNotes={filteredNotes}
                   tasks={filteredTasks}
                   projects={projects}
-                  busyCardId={busyCardId}
+                  busyCardIds={busyCardIds}
                   onDecideCard={handleDecideCard}
                   onOpenThread={handleOpenThread}
                   onOpenTask={handleSelectTask}
@@ -539,13 +615,24 @@ export function Workspace() {
               </div>
             ) : mobileTab === "threads" ? (
               selectedThread ? (
-                <ThreadPane
+                <ThreadConsole
                   thread={selectedThread}
+                  task={selectedThreadTask}
+                  openCards={allCards}
+                  busyCardIds={busyCardIds}
                   source={dataSource}
                   showBackButton
-                  onClose={() => setSelectedThreadId(null)}
+                  zoomed={consoleZoomed}
+                  onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
+                  onClose={() => {
+                    setConsoleZoomed(false);
+                    setSelectedThreadId(null);
+                  }}
                   onOpenTask={handleSelectTask}
                   onSendMessage={handleSendMessage}
+                  onDecideCard={handleDecideCard}
+                  onTogglePause={handleTogglePause}
+                  onSwapModel={handleSwapModel}
                 />
               ) : (
                 <div className="p-4">
@@ -608,5 +695,6 @@ export function Workspace() {
         onCreateTicket={handleCreateTicket}
       />
     </div>
+    </FactoryRealtimeProvider>
   );
 }

@@ -208,8 +208,8 @@ describe("pi-factory workspace UI", () => {
     });
     expect(screen.getByLabelText("Send message to thread")).toHaveValue("Draft for ACME-12");
     expect(runOpSpy).toHaveBeenCalledWith(
-      "tell",
-      { threadId: "thr-acme-12-build", text: "Draft for ACME-12" },
+      "steer",
+      { taskKey: "ACME-12", threadId: "thr-acme-12-build", text: "Draft for ACME-12" },
       "demo",
     );
   });
