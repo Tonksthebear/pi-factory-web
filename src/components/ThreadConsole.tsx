@@ -53,19 +53,33 @@ import { ModalDialog } from "./ui/Dialog";
 
 export type ComposerRoute = "steer" | "message" | "tell";
 
+/**
+ * Routes messages by thread binding rather than execution state:
+ * - Current task orchestrator binding -> `message`
+ * - Current task worker binding -> `steer`
+ * - All other threads (reviewers, delegates, detached/historical threads) -> `tell`
+ */
 export function resolveComposerRoute(
-  thread: Pick<ThreadSummary, "id" | "role" | "status" | "taskKey">,
-  liveStatus?: ThreadStatus,
+  thread: Pick<ThreadSummary, "id" | "role" | "taskKey">,
+  task?: Pick<TaskSummary, "activeThreadId" | "orchestratorThreadId"> | null,
 ): ComposerRoute {
   const role = thread.role.trim().toLowerCase();
-  const effectiveStatus = liveStatus ?? thread.status;
+  if (!thread.taskKey) {
+    return "tell";
+  }
   if (
-    thread.taskKey &&
-    (role === "orchestrator" || role === "lead" || role === "coordinator")
+    role === "orchestrator" ||
+    (task?.orchestratorThreadId !== undefined && task.orchestratorThreadId === thread.id)
   ) {
     return "message";
   }
-  if (thread.taskKey && role !== "delegate" && effectiveStatus === "running") {
+  if (role === "reviewer" || role === "delegate") {
+    return "tell";
+  }
+  if (task) {
+    return task.activeThreadId === thread.id ? "steer" : "tell";
+  }
+  if (role === "builder" || role === "worker") {
     return "steer";
   }
   return "tell";
@@ -145,10 +159,16 @@ const MODEL_PRESETS = [
   { provider: "openai", model: "gpt-5", label: "GPT-5" },
 ];
 
+interface OptimisticEcho {
+  entry: TranscriptEntry;
+  baselineIds: Set<string>;
+}
+
 export interface ThreadConsoleProps {
   thread: ThreadSummary | null;
   task?: TaskSummary | null;
   openCards?: CardItem[];
+  busyCardId?: string | null;
   source?: DataSource;
   showBackButton?: boolean;
   zoomed?: boolean;
@@ -161,7 +181,7 @@ export interface ThreadConsoleProps {
     message: string,
     source?: DataSource,
   ) => Promise<void>;
-  onDecideCard?: (card: CardItem, optionId: string, note?: string) => Promise<void>;
+  onDecideCard?: (card: CardItem, optionId: string, note?: string) => Promise<boolean | void>;
   onTogglePause?: (taskKey: string, paused: boolean) => Promise<void>;
   onSwapModel?: (payload: SwapThreadPayload, source?: DataSource) => Promise<void>;
 }
@@ -244,7 +264,7 @@ function ToolEntryCard({ entry }: { entry: TranscriptEntry }) {
 }
 
 function ThinkingEntryCard({ entry }: { entry: TranscriptEntry }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(entry.streaming));
   const summary = deriveThinkingSummary(entry);
   const durationLabel = formatDurationMs(entry.durationMs);
 
@@ -299,18 +319,27 @@ function TranscriptRow({ entry }: { entry: TranscriptEntry }) {
 
   return (
     <div
+      data-streaming={entry.streaming ? "true" : undefined}
       className={cn(
         "rounded-xl border p-3 text-xs",
         entry.kind === "user"
           ? "border-[var(--accent)]/40 bg-[var(--accent-soft)]/40"
           : entry.kind === "system"
             ? "border-[var(--border)] bg-[var(--surface-muted)]/60 text-[var(--text-muted)]"
-            : "border-[var(--border)] bg-[var(--surface)]",
+            : entry.streaming
+              ? "border-[var(--accent)]/50 bg-[var(--surface)]"
+              : "border-[var(--border)] bg-[var(--surface)]",
       )}
     >
       <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-subtle)]">
         <span className="flex items-center gap-1.5 font-semibold text-[var(--text-muted)]">
           <span>{entry.author}</span>
+          {entry.streaming && (
+            <span className="inline-flex items-center gap-1 text-[10px] font-normal text-[var(--accent-text)]">
+              <span className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+              Streaming
+            </span>
+          )}
           {entry.deliveryStatus === "sending" && (
             <span className="text-[10px] font-normal text-[var(--text-subtle)]">Sending...</span>
           )}
@@ -340,6 +369,7 @@ export function ThreadConsole({
   thread,
   task = null,
   openCards = [],
+  busyCardId = null,
   source,
   showBackButton = false,
   zoomed: controlledZoomed,
@@ -371,14 +401,15 @@ export function ThreadConsole({
   const [pendingThreads, setPendingThreads] = useState<Record<string, boolean>>({});
   const [historyByThread, setHistoryByThread] = useState<Record<string, string[]>>({});
   const [historyCursor, setHistoryCursor] = useState<number>(-1);
-  const [optimisticByThread, setOptimisticByThread] = useState<Record<string, TranscriptEntry[]>>(
+  const [optimisticByThread, setOptimisticByThread] = useState<Record<string, OptimisticEcho[]>>(
     {},
   );
 
   const [autoFollow, setAutoFollow] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
   const [cardDialogOpen, setCardDialogOpen] = useState(false);
-  const [cardNote, setCardNote] = useState("");
+  const [cardNotesById, setCardNotesById] = useState<Record<string, string>>({});
+  const [localBusyCardId, setLocalBusyCardId] = useState<string | null>(null);
   const [swapDialogOpen, setSwapDialogOpen] = useState(false);
   const [swapProvider, setSwapProvider] = useState("anthropic");
   const [swapModel, setSwapModel] = useState("claude-sonnet-4");
@@ -386,13 +417,17 @@ export function ThreadConsole({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const prevEntryCountRef = useRef(0);
+  const prevCommittedCountRef = useRef(0);
+  const autoFollowRef = useRef(autoFollow);
+  autoFollowRef.current = autoFollow;
+  const programmaticScrollRef = useRef(false);
 
   const draftKey = thread ? `${source ?? "live"}:${thread.id}` : "";
   const draft = draftKey ? (draftsByThread[draftKey] ?? "") : "";
   const sending = draftKey ? Boolean(pendingThreads[draftKey]) : false;
   const sentHistory = draftKey ? (historyByThread[draftKey] ?? []) : [];
-  const optimisticEntries = draftKey ? (optimisticByThread[draftKey] ?? []) : [];
+  const optimisticEchoes = draftKey ? (optimisticByThread[draftKey] ?? []) : [];
+  const effectiveBusyCardId = busyCardId ?? localBusyCardId;
 
   const threadOpenCards = useMemo(() => {
     if (!thread) return [];
@@ -405,17 +440,83 @@ export function ThreadConsole({
 
   const mergedEntries = useMemo(() => {
     const serverEntries = transcript?.entries ?? [];
-    if (optimisticEntries.length === 0) return serverEntries;
-    const serverUserContents = new Set(
-      serverEntries
-        .filter((e) => e.kind === "user")
-        .map((e) => e.content.trim()),
-    );
-    const remainingOptimistic = optimisticEntries.filter(
-      (opt) => !(opt.deliveryStatus === "delivered" && serverUserContents.has(opt.content.trim())),
-    );
-    return [...serverEntries, ...remainingOptimistic];
-  }, [transcript?.entries, optimisticEntries]);
+    const consumedServerIds = new Set<string>();
+    const remainingOptimistic: TranscriptEntry[] = [];
+
+    for (const echo of optimisticEchoes) {
+      if (echo.entry.deliveryStatus === "delivered") {
+        const match = serverEntries.find(
+          (srv) =>
+            srv.kind === "user" &&
+            !echo.baselineIds.has(srv.id) &&
+            !consumedServerIds.has(srv.id) &&
+            srv.content.trim() === echo.entry.content.trim(),
+        );
+        if (match) {
+          consumedServerIds.add(match.id);
+          continue;
+        }
+      }
+      remainingOptimistic.push(echo.entry);
+    }
+
+    const base: TranscriptEntry[] = [...serverEntries, ...remainingOptimistic];
+
+    const liveState = transcript?.liveState;
+    if (liveState) {
+      const existingRunningCallIds = new Set(
+        serverEntries
+          .filter((e) => e.kind === "tool" && e.status === "running" && e.toolCallId)
+          .map((e) => e.toolCallId!),
+      );
+      const nowIso = new Date().toISOString();
+
+      if (liveState.streamingThinking) {
+        base.push({
+          id: "__live_thinking__",
+          timestamp: nowIso,
+          kind: "thinking",
+          author: "Thinking",
+          content: liveState.streamingThinking,
+          status: "running",
+          streaming: true,
+        });
+      }
+
+      if (liveState.activeTools) {
+        for (const [idx, tool] of liveState.activeTools.entries()) {
+          if (tool.id && existingRunningCallIds.has(tool.id)) continue;
+          base.push({
+            id: `__live_tool_${tool.id ?? idx}`,
+            timestamp: tool.startedAt ?? nowIso,
+            kind: "tool",
+            author: "Tool",
+            toolCallId: tool.id,
+            toolName: tool.name,
+            args: tool.args,
+            summary: tool.summary,
+            content: "",
+            status: "running",
+            streaming: true,
+          });
+        }
+      }
+
+      if (liveState.streamingText) {
+        base.push({
+          id: "__live_assistant__",
+          timestamp: nowIso,
+          kind: "assistant",
+          author: thread?.title ?? "Agent",
+          content: liveState.streamingText,
+          status: "running",
+          streaming: true,
+        });
+      }
+    }
+
+    return base;
+  }, [transcript?.entries, transcript?.liveState, optimisticEchoes, thread?.title]);
 
   const virtualizer = useVirtualizer({
     count: mergedEntries.length,
@@ -441,38 +542,64 @@ export function ThreadConsole({
     },
   });
 
+  const totalVirtualSize = virtualizer.getTotalSize();
+
+  const pinToBottom = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    if (mergedEntries.length > 0) {
+      try {
+        virtualizer.scrollToIndex(mergedEntries.length - 1, { align: "end" });
+      } catch {
+        // Ignore scroll errors during unmount
+      }
+    }
+    el.scrollTop = el.scrollHeight;
+    programmaticScrollRef.current = false;
+  }, [mergedEntries.length, virtualizer]);
+
   // Reset scroll follow and history cursor when switching threads
   useEffect(() => {
     setAutoFollow(true);
     setUnreadCount(0);
     setHistoryCursor(-1);
-    prevEntryCountRef.current = 0;
+    prevCommittedCountRef.current = 0;
   }, [threadId]);
 
-  // Auto-follow bottom on new entries
-  useEffect(() => {
-    const count = mergedEntries.length;
-    const prevCount = prevEntryCountRef.current;
-    prevEntryCountRef.current = count;
+  const committedCount = transcript?.entries.length ?? 0;
+  const liveContentKey =
+    (transcript?.liveState?.streamingText?.length ?? 0) +
+    (transcript?.liveState?.streamingThinking?.length ?? 0) +
+    (transcript?.liveState?.activeTools?.length ?? 0);
 
-    if (count === 0) return;
+  // Auto-follow bottom on new entries, live text growth, or total height changes (e.g. expanded cards)
+  useEffect(() => {
+    const prevCommitted = prevCommittedCountRef.current;
+    prevCommittedCountRef.current = committedCount;
+
+    if (mergedEntries.length === 0) return;
 
     if (autoFollow) {
-      const el = scrollContainerRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-      }
-      if (count > 0) {
-        try {
-          virtualizer.scrollToIndex(count - 1, { align: "end" });
-        } catch {
-          // Ignore scroll errors during unmount
-        }
-      }
-    } else if (count > prevCount && prevCount > 0) {
-      setUnreadCount((prev) => prev + (count - prevCount));
+      pinToBottom();
+    } else if (committedCount > prevCommitted && prevCommitted > 0) {
+      setUnreadCount((prev) => prev + (committedCount - prevCommitted));
     }
-  }, [mergedEntries.length, autoFollow, virtualizer]);
+  }, [committedCount, mergedEntries.length, totalVirtualSize, liveContentKey, autoFollow, pinToBottom]);
+
+  // Keep viewport pinned to bottom when container height changes (e.g. composer grows)
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (autoFollowRef.current) {
+        pinToBottom();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [pinToBottom, threadId]);
 
   // Auto-grow textarea height
   useEffect(() => {
@@ -483,32 +610,47 @@ export function ThreadConsole({
   }, [draft, threadId]);
 
   const effectiveStatus: ThreadStatus = transcript?.status ?? thread?.status ?? "idle";
-  const effectiveModel = transcript?.model && transcript.model !== "unknown"
-    ? transcript.model
-    : (thread?.model ?? "unknown");
+  const effectiveModel =
+    transcript?.model && transcript.model !== "unknown"
+      ? transcript.model
+      : (thread?.model ?? "unknown");
   const effectiveTotalTokens = transcript?.totalTokens ?? thread?.totalTokens ?? 0;
   const effectiveInputTokens = transcript?.inputTokens ?? thread?.inputTokens ?? 0;
   const effectiveOutputTokens = transcript?.outputTokens ?? thread?.outputTokens ?? 0;
 
-  const runningToolEntry = useMemo(
-    () =>
-      [...mergedEntries]
-        .reverse()
-        .find((entry) => entry.kind === "tool" && entry.status === "running"),
-    [mergedEntries],
-  );
-  const activeToolName = transcript?.activeTool ?? runningToolEntry?.toolName;
+  const runningToolNames = useMemo(() => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    for (const tool of transcript?.liveState?.activeTools ?? []) {
+      if (!seen.has(tool.name)) {
+        seen.add(tool.name);
+        names.push(tool.name);
+      }
+    }
+    if (transcript?.activeTool && !seen.has(transcript.activeTool)) {
+      seen.add(transcript.activeTool);
+      names.push(transcript.activeTool);
+    }
+    for (const entry of mergedEntries) {
+      if (entry.kind === "tool" && entry.status === "running" && entry.toolName && !seen.has(entry.toolName)) {
+        seen.add(entry.toolName);
+        names.push(entry.toolName);
+      }
+    }
+    return names;
+  }, [transcript?.liveState?.activeTools, transcript?.activeTool, mergedEntries]);
+
   const isLiveStreaming = Boolean(
     thread &&
       (effectiveStatus === "running" ||
         transcript?.live ||
-        runningToolEntry ||
+        runningToolNames.length > 0 ||
+        Boolean(transcript?.liveState?.streamingText) ||
+        Boolean(transcript?.liveState?.streamingThinking) ||
         mergedEntries.some((entry) => entry.streaming)),
   );
 
-  const composerRoute: ComposerRoute = thread
-    ? resolveComposerRoute(thread, effectiveStatus)
-    : "tell";
+  const composerRoute: ComposerRoute = thread ? resolveComposerRoute(thread, task) : "tell";
 
   // Keyboard shortcuts: z (zoom), c (answer card), s (swap model), p (pause/resume)
   useEffect(() => {
@@ -551,6 +693,7 @@ export function ThreadConsole({
   ]);
 
   const handleScroll = useCallback(() => {
+    if (programmaticScrollRef.current) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -565,18 +708,8 @@ export function ThreadConsole({
   const handleJumpToLatest = useCallback(() => {
     setAutoFollow(true);
     setUnreadCount(0);
-    const el = scrollContainerRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-    if (mergedEntries.length > 0) {
-      try {
-        virtualizer.scrollToIndex(mergedEntries.length - 1, { align: "end" });
-      } catch {
-        // Ignore
-      }
-    }
-  }, [mergedEntries.length, virtualizer]);
+    pinToBottom();
+  }, [pinToBottom]);
 
   const setDraft = useCallback(
     (value: string) => {
@@ -592,8 +725,9 @@ export function ThreadConsole({
     if (!trimmed || sending) return;
 
     const boundSource = source;
-    const route = resolveComposerRoute(thread, effectiveStatus);
+    const route = resolveComposerRoute(thread, task);
     const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const baselineIds = new Set((transcript?.entries ?? []).map((e) => e.id));
     const optimisticEntry: TranscriptEntry = {
       id: optimisticId,
       timestamp: new Date().toISOString(),
@@ -607,7 +741,7 @@ export function ThreadConsole({
     setPendingThreads((prev) => ({ ...prev, [draftKey]: true }));
     setOptimisticByThread((prev) => ({
       ...prev,
-      [draftKey]: [...(prev[draftKey] ?? []), optimisticEntry],
+      [draftKey]: [...(prev[draftKey] ?? []), { entry: optimisticEntry, baselineIds }],
     }));
 
     try {
@@ -624,7 +758,9 @@ export function ThreadConsole({
       setOptimisticByThread((prev) => ({
         ...prev,
         [draftKey]: (prev[draftKey] ?? []).map((item) =>
-          item.id === optimisticId ? { ...item, deliveryStatus: "delivered" } : item,
+          item.entry.id === optimisticId
+            ? { ...item, entry: { ...item.entry, deliveryStatus: "delivered" } }
+            : item,
         ),
       }));
       setHistoryByThread((prev) => ({
@@ -640,7 +776,9 @@ export function ThreadConsole({
       setOptimisticByThread((prev) => ({
         ...prev,
         [draftKey]: (prev[draftKey] ?? []).map((item) =>
-          item.id === optimisticId ? { ...item, deliveryStatus: "failed" } : item,
+          item.entry.id === optimisticId
+            ? { ...item, entry: { ...item.entry, deliveryStatus: "failed" } }
+            : item,
         ),
       }));
     } finally {
@@ -651,7 +789,7 @@ export function ThreadConsole({
         return next;
       });
     }
-  }, [thread, draftKey, draft, sending, source, effectiveStatus, onSendMessage, opMutation]);
+  }, [thread, draftKey, draft, sending, source, task, transcript?.entries, onSendMessage, opMutation]);
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -690,13 +828,12 @@ export function ThreadConsole({
   const handleConfirmSwap = async (e: FormEvent) => {
     e.preventDefault();
     if (!thread || !swapModel.trim()) return;
+    // Target exclusively by threadId so the daemon never receives conflicting task + thread targets.
     const payload: SwapThreadPayload = {
-      taskKey: thread.taskKey,
       threadId: thread.id,
       provider: swapProvider.trim() || "anthropic",
       model: swapModel.trim(),
       reason: swapReason.trim() || "Operator model swap",
-      role: thread.role,
     };
     try {
       if (onSwapModel) {
@@ -716,24 +853,35 @@ export function ThreadConsole({
   };
 
   const handleAnswerInlineCard = async (card: CardItem, optionId: string) => {
+    const note = (cardNotesById[card.id] ?? "").trim() || undefined;
+    setLocalBusyCardId(card.id);
     try {
-      const note = cardNote.trim() || undefined;
       if (onDecideCard) {
-        await onDecideCard(card, optionId, note);
+        const result = await onDecideCard(card, optionId, note);
+        if (result === false) {
+          return;
+        }
       } else {
         await opMutation.mutateAsync({
           name: "decide",
-          payload: { cardId: card.id, optionId, note },
+          payload: note ? { cardId: card.id, optionId, note } : { cardId: card.id, optionId },
           source,
         });
         toast.success("Decision recorded");
       }
-      setCardNote("");
+      setCardNotesById((prev) => {
+        if (!(card.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[card.id];
+        return next;
+      });
       if (threadOpenCards.length <= 1) {
         setCardDialogOpen(false);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to answer card");
+    } finally {
+      setLocalBusyCardId((prev) => (prev === card.id ? null : prev));
     }
   };
 
@@ -874,7 +1022,7 @@ export function ThreadConsole({
           ) : (
             <div
               style={{
-                height: `${virtualizer.getTotalSize()}px`,
+                height: `${totalVirtualSize}px`,
                 width: "100%",
                 position: "relative",
               }}
@@ -913,8 +1061,12 @@ export function ThreadConsole({
               className="pointer-events-auto rounded-full shadow-[var(--shadow-sm)]"
             >
               <IconArrowDown size={12} />
-              Jump to latest
-              {unreadCount > 0 && <span className="font-mono-code">({unreadCount})</span>}
+              <span>Jump to latest</span>
+              {unreadCount > 0 && (
+                <span data-testid="unread-count" className="font-mono-code">
+                  ({unreadCount})
+                </span>
+              )}
             </Button>
           </div>
         )}
@@ -932,11 +1084,15 @@ export function ThreadConsole({
               aria-hidden="true"
             />
             <span className="truncate font-medium">
-              {activeToolName
-                ? `Running ${activeToolName}...`
-                : effectiveStatus === "waiting"
-                  ? "Live session · waiting for input"
-                  : "Streaming live turn..."}
+              {runningToolNames.length > 0
+                ? `Running ${runningToolNames.join(", ")}...`
+                : transcript?.liveState?.streamingThinking && !transcript?.liveState?.streamingText
+                  ? "Streaming thinking..."
+                  : transcript?.liveState?.streamingText
+                    ? "Streaming reply..."
+                    : effectiveStatus === "waiting"
+                      ? "Live session · waiting for input"
+                      : "Streaming live turn..."}
             </span>
           </span>
           <span className="font-mono-code shrink-0 text-[10px] opacity-80">{effectiveModel}</span>
@@ -997,37 +1153,45 @@ export function ThreadConsole({
           <p className="text-xs text-[var(--text-muted)]">All cards have been answered.</p>
         ) : (
           <div className="space-y-4">
-            {threadOpenCards.map((card) => (
-              <div
-                key={card.id}
-                className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2.5"
-              >
-                <div>
-                  <p className="text-sm font-semibold text-[var(--text)]">{card.title}</p>
-                  <p className="mt-1 text-xs text-[var(--text-muted)]">{card.question}</p>
+            {threadOpenCards.map((card) => {
+              const isCardBusy = effectiveBusyCardId === card.id;
+              return (
+                <div
+                  key={card.id}
+                  data-card-id={card.id}
+                  className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2.5"
+                >
+                  <div>
+                    <p className="text-sm font-semibold text-[var(--text)]">{card.title}</p>
+                    <p className="mt-1 text-xs text-[var(--text-muted)]">{card.question}</p>
+                  </div>
+                  <input
+                    type="text"
+                    value={cardNotesById[card.id] ?? ""}
+                    onChange={(e) =>
+                      setCardNotesById((prev) => ({ ...prev, [card.id]: e.target.value }))
+                    }
+                    placeholder="Optional note..."
+                    aria-label={`Decision note for ${card.title}`}
+                    disabled={isCardBusy}
+                    className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {card.options.map((opt) => (
+                      <Button
+                        key={opt.id}
+                        variant={opt.suggested ? "primary" : "outline"}
+                        size="xs"
+                        disabled={isCardBusy}
+                        onClick={() => void handleAnswerInlineCard(card, opt.id)}
+                      >
+                        {opt.label}
+                      </Button>
+                    ))}
+                  </div>
                 </div>
-                <input
-                  type="text"
-                  value={cardNote}
-                  onChange={(e) => setCardNote(e.target.value)}
-                  placeholder="Optional note..."
-                  aria-label="Decision note"
-                  className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
-                />
-                <div className="flex flex-wrap gap-1.5">
-                  {card.options.map((opt) => (
-                    <Button
-                      key={opt.id}
-                      variant={opt.suggested ? "primary" : "outline"}
-                      size="xs"
-                      onClick={() => void handleAnswerInlineCard(card, opt.id)}
-                    >
-                      {opt.label}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </ModalDialog>

@@ -18,6 +18,7 @@ import {
   type GateQuestionResult,
   type GateReviewResult,
   type GateRun,
+  type LiveToolCall,
   type OperationPayload,
   type OperationResponse,
   type PipelineSummary,
@@ -33,6 +34,7 @@ import {
   type TaskSummary,
   type TellPayload,
   type TellPersonPayload,
+  type ThreadLiveState,
   type ThreadStatus,
   type ThreadSummary,
   type ThreadTranscript,
@@ -281,6 +283,9 @@ export function adaptTask(raw: unknown): TaskSummary {
     openCardCount: asNumber(rec.open_card_count ?? rec.openCardCount, 0),
     activeThreadId: asOptionalString(
       rec.worker_thread_id ?? rec.threadId ?? rec.activeThreadId,
+    ),
+    orchestratorThreadId: asOptionalString(
+      rec.orchestrator_thread_id ?? rec.orchestratorThreadId,
     ),
     branch: asOptionalString(rec.branch),
     priority,
@@ -935,6 +940,91 @@ function extractArgs(raw: unknown): Record<string, unknown> | string | undefined
   return undefined;
 }
 
+function adaptLiveToolCall(raw: unknown): LiveToolCall | null {
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return { name: raw.trim() };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = asRecord(raw);
+  const name = asOptionalString(rec.name ?? rec.toolName ?? rec.tool_name);
+  if (!name) return null;
+  return {
+    id: asOptionalString(rec.id ?? rec.toolCallId ?? rec.tool_call_id),
+    name,
+    args: extractArgs(rec.args ?? rec.arguments ?? rec.input),
+    summary: asOptionalString(rec.summary ?? rec.title),
+    startedAt: rec.startedAt || rec.started_at ? asIsoTimestamp(rec.startedAt ?? rec.started_at) : undefined,
+  };
+}
+
+export function adaptLiveState(rawLive: unknown): {
+  live: boolean;
+  liveState?: ThreadLiveState;
+  status?: ThreadStatus;
+  activeTool?: string;
+} {
+  if (typeof rawLive === "boolean") {
+    return { live: rawLive };
+  }
+  if (!rawLive || typeof rawLive !== "object" || Array.isArray(rawLive)) {
+    return { live: false };
+  }
+  const liveObj = asRecord(rawLive);
+  const state = asOptionalString(liveObj.state);
+  const streamingText = asOptionalString(liveObj.streamingText ?? liveObj.streaming_text);
+  const streamingThinking = asOptionalString(
+    liveObj.streamingThinking ?? liveObj.streaming_thinking,
+  );
+  const rawTools = liveObj.activeTools ?? liveObj.active_tools;
+  let activeTools: LiveToolCall[] | undefined;
+  if (Array.isArray(rawTools)) {
+    const parsed = rawTools
+      .map(adaptLiveToolCall)
+      .filter((t): t is LiveToolCall => t !== null);
+    if (parsed.length > 0) activeTools = parsed;
+  } else {
+    const singular = adaptLiveToolCall(
+      liveObj.activeTool ?? liveObj.active_tool ?? liveObj.toolName,
+    );
+    if (singular) activeTools = [singular];
+  }
+
+  const hasActiveStreaming = Boolean(
+    streamingText || streamingThinking || (activeTools && activeTools.length > 0),
+  );
+  const live = Boolean(
+    hasActiveStreaming || (state && state.toLowerCase() !== "idle" && state.toLowerCase() !== "completed"),
+  );
+
+  const liveState: ThreadLiveState = {
+    ...(state ? { state } : {}),
+    ...(streamingText ? { streamingText } : {}),
+    ...(streamingThinking ? { streamingThinking } : {}),
+    ...(activeTools ? { activeTools } : {}),
+  };
+
+  return {
+    live,
+    liveState,
+    status: state ? normalizeThreadStatus(state) : hasActiveStreaming ? "running" : undefined,
+    activeTool: activeTools?.[0]?.name,
+  };
+}
+
+function normalizeEntryStatus(raw: unknown, isError?: boolean): "running" | "done" | "error" | undefined {
+  const rawStatus = asOptionalString(raw)?.toLowerCase();
+  if (rawStatus === "running" || rawStatus === "done" || rawStatus === "error") {
+    return rawStatus;
+  }
+  if (rawStatus === "completed" || rawStatus === "ok" || rawStatus === "success") {
+    return "done";
+  }
+  if (rawStatus === "failed" || isError) {
+    return "error";
+  }
+  return undefined;
+}
+
 export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry {
   const rec = asRecord(raw);
   const rawRole = asString(rec.role ?? rec.kind ?? rec.type, "assistant");
@@ -957,15 +1047,14 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
     kind = "system";
   }
 
-  const rawStatus = asOptionalString(rec.status);
+  const isError = asBoolean(rec.isError ?? rec.is_error, false);
   const status =
-    rawStatus === "running" || rawStatus === "done" || rawStatus === "error"
-      ? rawStatus
-      : rawStatus === "completed" || rawStatus === "ok" || rawStatus === "success"
-        ? "done"
-        : rawStatus === "failed"
-          ? "error"
-          : undefined;
+    normalizeEntryStatus(rec.status, isError) ??
+    (kind === "tool" && (lowered === "toolresult" || lowered === "tool_result")
+      ? isError
+        ? "error"
+        : "done"
+      : undefined);
 
   const content =
     extractTextContent(rec.content) ||
@@ -1005,6 +1094,7 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
     ),
     content,
     summary: asOptionalString(rec.summary ?? rec.title),
+    toolCallId: asOptionalString(rec.toolCallId ?? rec.tool_call_id ?? rec.callId),
     toolName: asOptionalString(rec.toolName ?? rec.tool_name ?? rec.name),
     args,
     output,
@@ -1023,21 +1113,205 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
   };
 }
 
+export function mergeToolResultIntoEntry(
+  target: TranscriptEntry,
+  result: TranscriptEntry,
+): TranscriptEntry {
+  const resultOutput = result.output ?? (result.content || undefined);
+  return {
+    ...target,
+    toolName: target.toolName ?? result.toolName,
+    summary: result.summary ?? target.summary,
+    args: target.args ?? result.args,
+    output: resultOutput ?? target.output,
+    stderr: result.stderr ?? target.stderr,
+    diff: result.diff ?? target.diff,
+    content: target.content || result.content,
+    durationMs: result.durationMs ?? target.durationMs,
+    exitCode: result.exitCode ?? target.exitCode,
+    status: result.status ?? "done",
+    streaming: false,
+  };
+}
+
+export function adaptTranscriptEntries(rawMessages: unknown[]): TranscriptEntry[] {
+  const entries: TranscriptEntry[] = [];
+  const toolIndexByCallId = new Map<string, number>();
+
+  for (const [idx, raw] of rawMessages.entries()) {
+    const rec = asRecord(raw);
+    const rawRole = asString(rec.role ?? rec.kind ?? rec.type, "assistant").toLowerCase();
+    const baseId = asString(rec.id, `entry-${idx}`);
+    const timestamp = asIsoTimestamp(rec.timestamp ?? rec.created_at);
+
+    // Handle toolResult / tool_result correlated by toolCallId
+    if (rawRole === "toolresult" || rawRole === "tool_result") {
+      const adapted = adaptTranscriptEntry(raw, idx);
+      if (adapted.toolCallId && toolIndexByCallId.has(adapted.toolCallId)) {
+        const targetIdx = toolIndexByCallId.get(adapted.toolCallId)!;
+        entries[targetIdx] = mergeToolResultIntoEntry(entries[targetIdx]!, adapted);
+      } else {
+        if (adapted.toolCallId) {
+          toolIndexByCallId.set(adapted.toolCallId, entries.length);
+        }
+        entries.push(adapted);
+      }
+      continue;
+    }
+
+    // Handle assistant messages that carry embedded thinking, toolCalls, or structured content blocks
+    const rawToolCalls = asArray(rec.toolCalls ?? rec.tool_calls);
+    const rawThinking = asOptionalString(rec.thinking);
+    const contentBlocks = Array.isArray(rec.content) ? rec.content : null;
+
+    if (
+      rawRole === "assistant" &&
+      (rawThinking || rawToolCalls.length > 0 || contentBlocks !== null)
+    ) {
+      if (rawThinking) {
+        entries.push({
+          id: `${baseId}:thinking`,
+          timestamp,
+          kind: "thinking",
+          author: "Thinking",
+          content: rawThinking,
+          durationMs:
+            typeof rec.thinkingDurationMs === "number"
+              ? rec.thinkingDurationMs
+              : undefined,
+        });
+      }
+
+      if (contentBlocks) {
+        const textParts: string[] = [];
+        for (const [bIdx, block] of contentBlocks.entries()) {
+          if (typeof block === "string") {
+            textParts.push(block);
+            continue;
+          }
+          const b = asRecord(block);
+          const bType = asString(b.type).toLowerCase();
+          if (bType === "thinking" || bType === "thought") {
+            const thought = asOptionalString(b.thinking ?? b.text ?? b.content);
+            if (thought) {
+              entries.push({
+                id: `${baseId}:thinking:${bIdx}`,
+                timestamp,
+                kind: "thinking",
+                author: "Thinking",
+                content: thought,
+              });
+            }
+          } else if (bType === "tool_use" || bType === "tool_call" || bType === "toolcall") {
+            const tcId = asOptionalString(b.id ?? b.toolCallId ?? b.tool_call_id);
+            const tcEntry: TranscriptEntry = {
+              id: `${baseId}:tool:${tcId ?? bIdx}`,
+              timestamp,
+              kind: "tool",
+              author: "Tool",
+              toolCallId: tcId,
+              toolName: asOptionalString(b.name ?? b.toolName ?? b.tool_name),
+              args: extractArgs(b.input ?? b.args ?? b.arguments),
+              content: "",
+              status: normalizeEntryStatus(b.status) ?? "running",
+            };
+            if (tcId) toolIndexByCallId.set(tcId, entries.length);
+            entries.push(tcEntry);
+          } else {
+            const text = asOptionalString(b.text ?? b.content);
+            if (text) textParts.push(text);
+          }
+        }
+        const joinedText = textParts.join("\n").trim();
+        if (joinedText) {
+          entries.push({
+            id: baseId,
+            timestamp,
+            kind: "assistant",
+            author: asString(rec.author, "Agent"),
+            content: joinedText,
+            tokenCount:
+              typeof rec.tokenCount === "number"
+                ? rec.tokenCount
+                : typeof rec.tokens === "number"
+                  ? rec.tokens
+                  : undefined,
+          });
+        }
+      } else {
+        const assistantText = asString(rec.content ?? rec.text ?? rec.body).trim();
+        if (assistantText) {
+          entries.push({
+            id: baseId,
+            timestamp,
+            kind: "assistant",
+            author: asString(rec.author, "Agent"),
+            content: assistantText,
+            tokenCount:
+              typeof rec.tokenCount === "number"
+                ? rec.tokenCount
+                : typeof rec.tokens === "number"
+                  ? rec.tokens
+                  : undefined,
+          });
+        }
+      }
+
+      for (const [tcIdx, rawTc] of rawToolCalls.entries()) {
+        const tc = asRecord(rawTc);
+        const tcId = asOptionalString(tc.id ?? tc.toolCallId ?? tc.tool_call_id);
+        const tcEntry: TranscriptEntry = {
+          id: `${baseId}:tool:${tcId ?? tcIdx}`,
+          timestamp,
+          kind: "tool",
+          author: "Tool",
+          toolCallId: tcId,
+          toolName: asOptionalString(tc.name ?? tc.toolName ?? tc.tool_name),
+          summary: asOptionalString(tc.summary ?? tc.title),
+          args: extractArgs(tc.args ?? tc.arguments ?? tc.input),
+          output: asOptionalString(tc.output ?? tc.stdout ?? tc.result),
+          stderr: asOptionalString(tc.stderr),
+          diff: asOptionalString(tc.diff ?? tc.patch),
+          durationMs:
+            typeof tc.durationMs === "number"
+              ? tc.durationMs
+              : typeof tc.duration_ms === "number"
+                ? tc.duration_ms
+                : undefined,
+          exitCode:
+            typeof tc.exitCode === "number"
+              ? tc.exitCode
+              : typeof tc.exit_code === "number"
+                ? tc.exit_code
+                : undefined,
+          content: asString(tc.content),
+          status: normalizeEntryStatus(tc.status, asBoolean(tc.isError ?? tc.is_error, false)) ?? "running",
+        };
+        if (tcId) toolIndexByCallId.set(tcId, entries.length);
+        entries.push(tcEntry);
+      }
+
+      continue;
+    }
+
+    const adapted = adaptTranscriptEntry(raw, idx);
+    if (adapted.kind === "tool" && adapted.toolCallId) {
+      toolIndexByCallId.set(adapted.toolCallId, entries.length);
+    }
+    entries.push(adapted);
+  }
+
+  return entries;
+}
+
 export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): ThreadTranscript {
   const rec = asRecord(raw);
-  const rawLive = rec.live;
-  const liveObj = rawLive && typeof rawLive === "object" ? asRecord(rawLive) : null;
-  const liveState = liveObj ? asOptionalString(liveObj.state) : undefined;
-  const live =
-    typeof rawLive === "boolean"
-      ? rawLive
-      : Boolean(liveObj && (!liveState || liveState.toLowerCase() !== "idle"));
-  const activeTool = liveObj
-    ? asOptionalString(liveObj.activeTool ?? liveObj.active_tool ?? liveObj.toolName)
-    : asOptionalString(rec.activeTool ?? rec.active_tool);
+  const adaptedLive = adaptLiveState(rec.live);
+  const activeTool =
+    adaptedLive.activeTool ?? asOptionalString(rec.activeTool ?? rec.active_tool);
 
   const status = normalizeThreadStatus(
-    liveState ?? rec.state ?? rec.status ?? (live ? "running" : "idle"),
+    adaptedLive.status ?? rec.state ?? rec.status ?? (adaptedLive.live ? "running" : "idle"),
   );
   const hasUsage = Boolean(rec.usage || rec.tokens || rec.totalTokens || rec.total_tokens);
   const tokens = hasUsage ? extractTokens(rec) : undefined;
@@ -1050,12 +1324,13 @@ export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): T
     model: asString(rec.model, "unknown"),
     status,
     taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
-    live,
+    live: adaptedLive.live,
+    liveState: adaptedLive.liveState,
     activeTool,
     inputTokens: tokens?.input,
     outputTokens: tokens?.output,
     totalTokens: tokens?.total,
-    entries: asArray(rec.messages ?? rec.entries).map(adaptTranscriptEntry),
+    entries: adaptTranscriptEntries(asArray(rec.messages ?? rec.entries)),
   };
 }
 
@@ -1193,32 +1468,41 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
     };
   }
 
+  if (rec.type === "thread_subscribed") {
+    const threadId = asString(rec.threadId ?? rec.thread_id);
+    if (!threadId) return null;
+    const snapshotRaw =
+      rec.snapshot && typeof rec.snapshot === "object"
+        ? rec.snapshot
+        : rec.transcript && typeof rec.transcript === "object"
+          ? rec.transcript
+          : rec;
+    return {
+      type: "thread_subscribed",
+      threadId,
+      transcript: adaptThreadTranscript(snapshotRaw, threadId),
+    };
+  }
+
   if (rec.type === "thread_update") {
     const threadId = asString(rec.threadId ?? rec.thread_id);
     if (!threadId) return null;
     const update = rec.update && typeof rec.update === "object" ? asRecord(rec.update) : rec;
-    const appendedMessages = asArray(update.appendedMessages).map(adaptTranscriptEntry);
-    const rawLive = update.live;
-    const liveObj = rawLive && typeof rawLive === "object" ? asRecord(rawLive) : null;
-    const liveState = liveObj ? asOptionalString(liveObj.state) : undefined;
-    const activeTool = liveObj
-      ? asOptionalString(liveObj.activeTool ?? liveObj.active_tool ?? liveObj.toolName)
-      : asOptionalString(update.activeTool ?? update.active_tool);
-    const live =
-      typeof rawLive === "boolean"
-        ? rawLive
-        : liveObj
-          ? !liveState || liveState.toLowerCase() !== "idle"
-          : undefined;
+    const appendedMessages = adaptTranscriptEntries(asArray(update.appendedMessages));
+    const hasLive = update.live !== undefined;
+    const adaptedLive = hasLive ? adaptLiveState(update.live) : undefined;
+    const activeTool =
+      adaptedLive?.activeTool ?? asOptionalString(update.activeTool ?? update.active_tool);
     const usage = update.usage ? extractTokens(update) : undefined;
-    const statusRaw = liveState ?? update.state ?? update.status;
+    const statusRaw = adaptedLive?.status ?? update.state ?? update.status;
 
     return {
       type: "thread_update",
       threadId,
       taskKey: asOptionalString(rec.task_key ?? rec.taskKey ?? update.task_key ?? update.taskKey),
       status: statusRaw ? normalizeThreadStatus(statusRaw) : undefined,
-      live,
+      live: adaptedLive?.live,
+      liveState: adaptedLive?.liveState,
       activeTool,
       usage,
       totalTokens: usage?.total,

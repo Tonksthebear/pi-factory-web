@@ -1091,8 +1091,27 @@ export class DemoFactoryStore {
     }
 
     if (name === "swap-thread") {
-      const p = payload as { threadId?: string; taskKey?: string; model?: string; provider?: string; reason?: string };
-      const targetId = p.threadId;
+      const p = payload as {
+        threadId?: string;
+        thread?: string;
+        taskKey?: string;
+        task?: string;
+        model?: string;
+        provider?: string;
+        reason?: string;
+      };
+      const targetThread = p.threadId ?? p.thread;
+      const targetTask = p.taskKey ?? p.task;
+      if (targetThread && targetTask) {
+        return {
+          ok: false,
+          op: name,
+          message: "Specify either task or thread for swap-thread, not both",
+        };
+      }
+      const targetId =
+        targetThread ??
+        this.state.threads.find((th) => th.taskKey === targetTask)?.id;
       if (!targetId || !p.model) {
         return { ok: false, op: name, message: "Thread and model are required" };
       }
@@ -1119,7 +1138,7 @@ export class DemoFactoryStore {
         result: { threadId: targetId, model: p.model },
         text: `Swapped thread to ${p.model}`,
         threadId: targetId,
-        taskKey: p.taskKey,
+        taskKey: targetTask,
         message: `Swapped thread to ${p.model}`,
       };
     }

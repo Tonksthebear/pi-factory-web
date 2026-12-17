@@ -97,8 +97,8 @@ export function Workspace() {
     }
   }, []);
 
-  const realtime = useFactoryRealtime(selectedThreadId, handleWsFrame);
-  const { connectionState, offlineFallback } = realtime;
+  const realtime = useFactoryRealtime(null, handleWsFrame);
+  const { connectionState, offlineFallback, subscriptionController } = realtime;
 
   const dataSource = data?.source;
   const projects = data?.projects ?? [];
@@ -208,7 +208,7 @@ export function Workspace() {
   );
 
   const handleDecideCard = useCallback(
-    async (card: CardItem, optionId: string, note?: string) => {
+    async (card: CardItem, optionId: string, note?: string): Promise<boolean> => {
       setBusyCardId(card.id);
       try {
         const res = await opMutation.mutateAsync({
@@ -217,8 +217,10 @@ export function Workspace() {
           source: dataSource,
         });
         toast.success(res.message ?? "Decision recorded");
+        return true;
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to record decision");
+        return false;
       } finally {
         setBusyCardId(null);
       }
@@ -500,7 +502,7 @@ export function Workspace() {
   );
 
   return (
-    <FactoryRealtimeProvider value={realtime}>
+    <FactoryRealtimeProvider value={subscriptionController}>
     <div className="h-full w-full overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {isDesktop ? (
         <PanelGroup direction="horizontal" autoSaveId="pi-factory-3pane" className="h-full">
@@ -538,6 +540,7 @@ export function Workspace() {
               thread={selectedThread}
               task={selectedThreadTask}
               openCards={allCards}
+              busyCardId={busyCardId}
               source={dataSource}
               zoomed={consoleZoomed}
               onToggleZoom={() => setConsoleZoomed((prev) => !prev)}
@@ -603,6 +606,7 @@ export function Workspace() {
                   thread={selectedThread}
                   task={selectedThreadTask}
                   openCards={allCards}
+                  busyCardId={busyCardId}
                   source={dataSource}
                   showBackButton
                   zoomed={consoleZoomed}

@@ -55,6 +55,7 @@ export interface TaskSummary {
   childKeys?: string[];
   openCardCount: number;
   activeThreadId?: string;
+  orchestratorThreadId?: string;
   branch?: string;
   priority?: "low" | "normal" | "high" | "urgent";
   updatedAt: string;
@@ -212,6 +213,21 @@ export interface TaskDetail extends TaskSummary {
 
 export type TranscriptEntryKind = "user" | "assistant" | "tool" | "thinking" | "system";
 
+export interface LiveToolCall {
+  id?: string;
+  name: string;
+  args?: Record<string, unknown> | string;
+  summary?: string;
+  startedAt?: string;
+}
+
+export interface ThreadLiveState {
+  state?: string;
+  streamingText?: string;
+  streamingThinking?: string;
+  activeTools?: LiveToolCall[];
+}
+
 export interface TranscriptEntry {
   id: string;
   timestamp: string;
@@ -219,6 +235,7 @@ export interface TranscriptEntry {
   author: string;
   content: string;
   summary?: string;
+  toolCallId?: string;
   toolName?: string;
   args?: Record<string, unknown> | string;
   output?: string;
@@ -242,6 +259,7 @@ export interface ThreadTranscript {
   status: ThreadStatus;
   taskKey?: string;
   live: boolean;
+  liveState?: ThreadLiveState;
   activeTool?: string;
   inputTokens?: number;
   outputTokens?: number;
@@ -375,12 +393,19 @@ export interface WsEventFrame {
   };
 }
 
+export interface WsThreadSubscribedFrame {
+  type: "thread_subscribed";
+  threadId: string;
+  transcript: ThreadTranscript;
+}
+
 export interface WsThreadUpdateFrame {
   type: "thread_update";
   threadId: string;
   taskKey?: string;
   status?: ThreadStatus;
   live?: boolean;
+  liveState?: ThreadLiveState;
   activeTool?: string;
   totalTokens?: number;
   usage?: { input: number; output: number; total: number };
@@ -389,7 +414,7 @@ export interface WsThreadUpdateFrame {
   updatedAt: string;
 }
 
-export type WsFrame = WsEventFrame | WsThreadUpdateFrame;
+export type WsFrame = WsEventFrame | WsThreadSubscribedFrame | WsThreadUpdateFrame;
 
 export type ConnectionState =
   | "connecting"

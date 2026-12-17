@@ -2,6 +2,7 @@ export {
   adaptBootstrap,
   adaptCard,
   adaptDelegateNote,
+  adaptLiveState,
   adaptOperationResponse,
   adaptPipeline,
   adaptProject,
@@ -10,9 +11,11 @@ export {
   adaptTaskThreadLink,
   adaptThread,
   adaptThreadTranscript,
+  adaptTranscriptEntries,
   adaptTranscriptEntry,
   adaptWsFrame,
   formatOperationPayload,
+  mergeToolResultIntoEntry,
 } from "./adapters";
 export {
   defaultFactoryClient,
@@ -25,6 +28,7 @@ export {
 } from "./client";
 export { DEMO_BASE_TIME, DemoFactoryStore } from "./demo";
 export {
+  applyThreadSubscribedToCache,
   applyThreadUpdateToCache,
   FactoryClientProvider,
   FactoryRealtimeProvider,
@@ -39,6 +43,7 @@ export {
   useThreadTranscript,
   type FactoryRealtimeContextValue,
   type OperationVariables,
+  type ThreadSubscriptionController,
 } from "./hooks";
 export {
   isPersonHeldCard,
@@ -63,6 +68,7 @@ export {
   type GateQuestionResult,
   type GateReviewResult,
   type GateRun,
+  type LiveToolCall,
   type OperationPayload,
   type OperationResponse,
   type PipelineSummary,
@@ -78,6 +84,7 @@ export {
   type TaskSummary,
   type TellPayload,
   type TellPersonPayload,
+  type ThreadLiveState,
   type ThreadStatus,
   type ThreadSummary,
   type ThreadTranscript,
@@ -85,5 +92,6 @@ export {
   type TranscriptEntryKind,
   type WsEventFrame,
   type WsFrame,
+  type WsThreadSubscribedFrame,
   type WsThreadUpdateFrame,
 } from "./types";
