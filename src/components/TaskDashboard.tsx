@@ -15,7 +15,7 @@ import {
   IconTerminal2,
   IconX,
 } from "@tabler/icons-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   isPersonHeldCard,
   useTaskDetail,
@@ -45,6 +45,7 @@ export interface TaskDashboardProps {
   allTasks: TaskSummary[];
   allThreads: ThreadSummary[];
   selectedThreadId: string | null;
+  highlightedCardId?: string | null;
   busyCardIds: Readonly<Record<string, boolean>>;
   onGoHome: () => void;
   onSelectProject: (projectId: string) => void;
@@ -95,6 +96,7 @@ export function TaskDashboard({
   allTasks,
   allThreads,
   selectedThreadId,
+  highlightedCardId,
   busyCardIds,
   onGoHome,
   onSelectProject,
@@ -106,6 +108,15 @@ export function TaskDashboard({
 }: TaskDashboardProps) {
   const { data: detail, isLoading, isError, error } = useTaskDetail(taskKey);
   const [activeTab, setActiveTab] = useState<DashboardSubTab>("overview");
+  const highlightedCardRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!highlightedCardId || !detail) return;
+    if (detail.openCards.some((card) => card.id === highlightedCardId)) {
+      setActiveTab("overview");
+      highlightedCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightedCardId, detail]);
 
   const projectName = useMemo(() => {
     if (!detail) return "";
@@ -468,12 +479,17 @@ export function TaskDashboard({
               </h3>
               {detail.openCards.map((card) => {
                 const personHeld = isPersonHeldCard(card);
+                const isHighlighted = highlightedCardId === card.id;
                 return (
                   <div
                     key={card.id}
+                    ref={isHighlighted ? highlightedCardRef : undefined}
+                    data-card-id={card.id}
+                    data-highlighted={isHighlighted ? "true" : undefined}
                     className={cn(
-                      "rounded-xl border bg-[var(--surface)] p-4",
+                      "rounded-xl border bg-[var(--surface)] p-4 transition-shadow",
                       personHeld ? "border-[var(--warning)]/40" : "border-[var(--border)]",
+                      isHighlighted && "ring-2 ring-[var(--accent)] border-[var(--accent)]",
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">

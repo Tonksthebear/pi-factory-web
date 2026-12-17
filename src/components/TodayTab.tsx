@@ -3,8 +3,10 @@ import {
   IconRobot,
   IconTerminal2,
 } from "@tabler/icons-react";
+import { useEffect, useRef } from "react";
 import type { CardItem, DelegateNote, ProjectSummary, TaskSummary } from "../api";
 import { formatShortTime } from "../lib/format";
+import { cn } from "../lib/utils";
 import { isRunningTask } from "./statusHelpers";
 import { TaskStatusIndicator } from "./StatusIndicator";
 import { Badge } from "./ui/Badge";
@@ -16,6 +18,7 @@ export interface TodayTabProps {
   tasks: TaskSummary[];
   projects: ProjectSummary[];
   busyCardIds: Readonly<Record<string, boolean>>;
+  highlightedCardId?: string | null;
   onDecideCard: (card: CardItem, optionId: string) => void;
   onOpenThread: (threadId: string) => void;
   onOpenTask: (taskKey: string) => void;
@@ -27,12 +30,21 @@ export function TodayTab({
   tasks,
   projects,
   busyCardIds,
+  highlightedCardId,
   onDecideCard,
   onOpenThread,
   onOpenTask,
 }: TodayTabProps) {
   const runningTasks = tasks.filter(isRunningTask);
   const projectMap = new Map(projects.map((p) => [p.id, p.name]));
+  const highlightedCardRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!highlightedCardId) return;
+    if (cards.some((card) => card.id === highlightedCardId)) {
+      highlightedCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightedCardId, cards]);
 
   return (
     <div className="space-y-6">
@@ -51,13 +63,20 @@ export function TodayTab({
           <div className="space-y-3">
             {cards.map((card) => {
               const isBusy = Boolean(busyCardIds[card.id]);
+              const isHighlighted = highlightedCardId === card.id;
               return (
                 <article
                   key={card.id}
+                  ref={isHighlighted ? highlightedCardRef : undefined}
+                  data-card-id={card.id}
+                  data-highlighted={isHighlighted ? "true" : undefined}
                   onClick={() => {
                     if (card.threadId) onOpenThread(card.threadId);
                   }}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+                  className={cn(
+                    "rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] transition-colors hover:border-[var(--border-strong)] cursor-pointer",
+                    isHighlighted && "ring-2 ring-[var(--accent)] border-[var(--accent)]",
+                  )}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">

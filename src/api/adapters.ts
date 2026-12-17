@@ -1525,6 +1525,7 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
   const rec = asRecord(raw);
   if (rec.type === "event") {
     const ev = rec.event && typeof rec.event === "object" ? asRecord(rec.event) : rec;
+    const cardRec = ev.card && typeof ev.card === "object" ? asRecord(ev.card) : undefined;
     const body = asOptionalString(ev.body);
     const summary = body ?? asString(ev.summary ?? ev.message ?? ev.text);
     return {
@@ -1535,10 +1536,11 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
         title: asOptionalString(ev.title),
         summary,
         body,
-        taskKey: asOptionalString(ev.task_key ?? ev.taskKey ?? ev.key),
-        projectId: asOptionalString(ev.project_id ?? ev.projectId ?? ev.project),
-        threadId: asOptionalString(ev.threadId ?? ev.thread_id),
-        cardId: asOptionalString(ev.cardId ?? ev.card_id),
+        holder: asOptionalString(ev.holder ?? ev.asked_of ?? ev.askedOf ?? cardRec?.holder),
+        taskKey: asOptionalString(ev.task_key ?? ev.taskKey ?? ev.key ?? cardRec?.task_key ?? cardRec?.taskKey),
+        projectId: asOptionalString(ev.project_id ?? ev.projectId ?? ev.project ?? cardRec?.project_id ?? cardRec?.projectId),
+        threadId: asOptionalString(ev.threadId ?? ev.thread_id ?? cardRec?.threadId ?? cardRec?.thread_id),
+        cardId: asOptionalString(ev.cardId ?? ev.card_id ?? cardRec?.id),
         createdAt: asIsoTimestamp(ev.at ?? ev.created_at ?? ev.createdAt, new Date().toISOString()),
       },
     };
