@@ -1,10 +1,42 @@
-export function App() {
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useState } from "react";
+import { Toaster } from "sonner";
+import { defaultFactoryClient, FactoryClientProvider, type FactoryClient } from "./api";
+import { Workspace } from "./components/Workspace";
+import { ThemeProvider, useTheme } from "./lib/theme";
+
+function ThemedToaster() {
+  const { theme } = useTheme();
+  return <Toaster theme={theme} position="bottom-right" richColors closeButton />;
+}
+
+export interface AppProps {
+  client?: FactoryClient;
+  queryClient?: QueryClient;
+}
+
+export function App({ client = defaultFactoryClient, queryClient }: AppProps = {}) {
+  const [defaultQueryClient] = useState(
+    () =>
+      queryClient ??
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            retry: false,
+            refetchOnWindowFocus: false,
+          },
+        },
+      }),
+  );
+
   return (
-    <main className="flex h-full items-center justify-center p-6">
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-sm">
-        <h1 className="text-lg font-semibold">pi-factory</h1>
-        <p className="mt-1 text-sm text-[var(--text-muted)]">Local-first Factory workspace.</p>
-      </div>
-    </main>
+    <ThemeProvider>
+      <QueryClientProvider client={defaultQueryClient}>
+        <FactoryClientProvider client={client}>
+          <Workspace />
+          <ThemedToaster />
+        </FactoryClientProvider>
+      </QueryClientProvider>
+    </ThemeProvider>
   );
 }
