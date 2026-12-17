@@ -42,6 +42,20 @@ import {
 
 type JsonRecord = Record<string, unknown>;
 
+interface PipelineGateItemMeta {
+  id: string;
+  kind?: string;
+  label?: string;
+  command?: string;
+  askedOf?: string;
+}
+
+interface PipelineStageMeta {
+  id: string;
+  label: string;
+  gateItems: Map<string, PipelineGateItemMeta>;
+}
+
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as JsonRecord)
@@ -148,8 +162,34 @@ function normalizeDelegateStatus(raw: unknown): DelegateStatus {
   return "idle";
 }
 
+function hasChildrenDoneGate(pipelineJson: unknown): boolean {
+  const parsed = parseJsonValue(pipelineJson);
+  if (!parsed || typeof parsed !== "object") return false;
+  const pipelineRec = asRecord(parsed);
+  const stages = asArray(pipelineRec.stages);
+  for (const stage of stages) {
+    const stageRec = asRecord(stage);
+    const gateRec = asRecord(stageRec.gate);
+    const items = asArray(gateRec.items ?? stageRec.items);
+    for (const item of items) {
+      const itemRec = asRecord(item);
+      const kind = asString(itemRec.kind ?? itemRec.type).toLowerCase();
+      if (kind === "children-done") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function normalizeKind(rec: JsonRecord): TaskKind {
-  if (asBoolean(rec.is_goal, false)) return "goal";
+  const shapedKind = asString(rec.shaped_kind).toLowerCase();
+  if (shapedKind === "goal" || shapedKind === "ticket" || shapedKind === "task") {
+    return shapedKind;
+  }
+  if (hasChildrenDoneGate(rec.pipeline_json)) {
+    return "goal";
+  }
   const val = asString(rec.kind, "task").toLowerCase();
   if (val === "goal" || val === "ticket" || val === "task") return val;
   return "task";
@@ -181,7 +221,7 @@ export function adaptCard(raw: unknown, fallbackProjectId = ""): CardItem {
       ? rawKind
       : "decision";
 
-  const holder = asString(rec.holder, "person");
+  const holder = asString(rec.holder_kind ?? rec.holder, "person");
   const status = asOptionalString(rec.status);
   const options = adaptCardOptions(rec.options_json ?? rec.options);
 
@@ -208,10 +248,12 @@ export function adaptTask(raw: unknown): TaskSummary {
   const pipeline =
     typeof pipelineVal === "string"
       ? pipelineVal
-      : asOptionalString(asRecord(pipelineVal).name ?? asRecord(pipelineVal).id);
+      : asOptionalString(asRecord(pipelineVal).label ?? asRecord(pipelineVal).name ?? asRecord(pipelineVal).id);
   const stageVal = rec.stage;
   const stage =
-    typeof stageVal === "string" ? stageVal : asOptionalString(asRecord(stageVal).name);
+    typeof stageVal === "string"
+      ? stageVal
+      : asOptionalString(asRecord(stageVal).label ?? asRecord(stageVal).id);
 
   const rawPriority = asOptionalString(rec.priority);
   const priority =
@@ -247,7 +289,7 @@ export function adaptTask(raw: unknown): TaskSummary {
 }
 
 function extractTokens(rec: JsonRecord): { input: number; output: number; total: number } {
-  const rawTokens = rec.tokens;
+  const rawTokens = rec.usage ?? rec.tokens;
   if (typeof rawTokens === "number" && Number.isFinite(rawTokens)) {
     return { input: 0, output: 0, total: rawTokens };
   }
@@ -264,26 +306,96 @@ function extractTokens(rec: JsonRecord): { input: number; output: number; total:
   return { input, output, total };
 }
 
+function extractElapsedSeconds(rec: JsonRecord): number {
+  if (typeof rec.elapsedSeconds === "number" && Number.isFinite(rec.elapsedSeconds)) {
+    return Math.max(0, Math.floor(rec.elapsedSeconds));
+  }
+  if (typeof rec.elapsed_seconds === "number" && Number.isFinite(rec.elapsed_seconds)) {
+    return Math.max(0, Math.floor(rec.elapsed_seconds));
+  }
+  if (typeof rec.elapsedMs === "number" && Number.isFinite(rec.elapsedMs)) {
+    return Math.max(0, Math.floor(rec.elapsedMs / 1000));
+  }
+  if (typeof rec.uptimeMs === "number" && Number.isFinite(rec.uptimeMs)) {
+    return Math.max(0, Math.floor(rec.uptimeMs / 1000));
+  }
+  const sinceVal = rec.since ?? rec.lastActivityAt ?? rec.started_at ?? rec.startedAt;
+  if (typeof sinceVal === "number" && Number.isFinite(sinceVal)) {
+    const ms = sinceVal < 1_000_000_000_000 ? sinceVal * 1000 : sinceVal;
+    return Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  }
+  if (typeof sinceVal === "string" && sinceVal.length > 0) {
+    const ms = new Date(sinceVal).getTime();
+    if (Number.isFinite(ms)) {
+      return Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    }
+  }
+  return 0;
+}
+
 export function adaptThread(raw: unknown): ThreadSummary {
   const rec = asRecord(raw);
-  const id = asString(rec.threadId ?? rec.id);
+  const id = asString(rec.threadId ?? rec.thread_id ?? rec.id);
   const tokens = extractTokens(rec);
+  const statusField =
+    rec.status && typeof rec.status === "object"
+      ? asRecord(rec.status).state
+      : rec.state ?? rec.status;
+
+  const projectId = asString(
+    rec.project_id ??
+      rec.projectId ??
+      rec.project ??
+      (asString(rec.targetKind).toLowerCase() === "project" ? rec.targetId : undefined),
+  );
+
   return {
     id,
-    projectId: asString(rec.project_id ?? rec.projectId),
+    projectId,
     taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
     title: asString(rec.targetLabel ?? rec.title, id || "Thread"),
-    role: asString(rec.role, "agent"),
+    role: asString(rec.role ?? rec.kind, "agent"),
     model: asString(rec.model, "unknown"),
-    status: normalizeThreadStatus(rec.state ?? rec.status),
+    status: normalizeThreadStatus(statusField),
     inputTokens: tokens.input,
     outputTokens: tokens.output,
     totalTokens: tokens.total,
-    startedAt: asIsoTimestamp(rec.started_at ?? rec.startedAt),
-    updatedAt: asIsoTimestamp(rec.updated_at ?? rec.updatedAt),
+    elapsedSeconds: extractElapsedSeconds(rec),
+    startedAt: asIsoTimestamp(rec.since ?? rec.started_at ?? rec.startedAt),
+    updatedAt: asIsoTimestamp(rec.lastActivityAt ?? rec.updated_at ?? rec.updatedAt),
     lastMessagePreview: asOptionalString(
       rec.last_message_preview ?? rec.lastMessagePreview ?? rec.preview,
     ),
+  };
+}
+
+export function adaptTaskThreadLink(
+  raw: unknown,
+  fallbackProjectId: string,
+  fallbackTaskKey: string,
+): ThreadSummary {
+  const rec = asRecord(raw);
+  const id = asString(rec.thread_id ?? rec.threadId ?? rec.id);
+  const statusObj = rec.status && typeof rec.status === "object" ? asRecord(rec.status) : null;
+  const statusVal = statusObj ? statusObj.state : rec.status ?? rec.state;
+  const tokens = extractTokens(rec);
+  const role = asString(rec.kind ?? rec.role, "agent");
+
+  return {
+    id,
+    projectId: asString(rec.project_id ?? rec.projectId, fallbackProjectId),
+    taskKey: asOptionalString(rec.task_key ?? rec.taskKey) ?? fallbackTaskKey,
+    title: asString(rec.title ?? rec.label, `${fallbackTaskKey} ${role}`),
+    role,
+    model: asString(rec.model ?? statusObj?.model, "unknown"),
+    status: normalizeThreadStatus(statusVal),
+    inputTokens: tokens.input,
+    outputTokens: tokens.output,
+    totalTokens: tokens.total,
+    elapsedSeconds: extractElapsedSeconds(statusObj ?? rec),
+    startedAt: asIsoTimestamp(rec.created_at ?? rec.started_at ?? rec.startedAt),
+    updatedAt: asIsoTimestamp(rec.updated_at ?? rec.updatedAt ?? statusObj?.updatedAt),
+    lastMessagePreview: asOptionalString(rec.last_message_preview ?? rec.preview),
   };
 }
 
@@ -295,10 +407,7 @@ export function adaptProject(raw: unknown): ProjectSummary {
         name: asString(rawDelegate.name, "delegate"),
         status: normalizeDelegateStatus(rawDelegate.state ?? rawDelegate.status),
         startedAt: asOptionalString(rawDelegate.started_at ?? rawDelegate.startedAt),
-        elapsedSeconds: asNumber(
-          rawDelegate.elapsed_seconds ?? rawDelegate.elapsedSeconds,
-          0,
-        ),
+        elapsedSeconds: extractElapsedSeconds(rawDelegate),
         currentFocus: asOptionalString(
           rawDelegate.current_focus ?? rawDelegate.currentFocus,
         ),
@@ -316,34 +425,76 @@ export function adaptProject(raw: unknown): ProjectSummary {
   };
 }
 
-export function adaptDelegateNote(raw: unknown): DelegateNote {
+export function adaptDelegateNote(
+  raw: unknown,
+  projectNamesById?: Map<string, string>,
+): DelegateNote {
   const rec = asRecord(raw);
+  const projectId = asString(rec.project ?? rec.project_id ?? rec.projectId);
+  const projectName =
+    asOptionalString(rec.project_name ?? rec.projectName) ??
+    projectNamesById?.get(projectId) ??
+    (projectId || "project");
+  const delegateName = asString(
+    rec.author_label ?? rec.delegate_name ?? rec.delegateName ?? rec.author,
+    "delegate",
+  );
+  const createdAt = asIsoTimestamp(rec.updated_at ?? rec.created_at ?? rec.createdAt);
+  const id = asString(rec.id, `${projectId}:${delegateName}:${createdAt}`);
+
   return {
-    id: asString(rec.id, `note-${Math.random().toString(36).slice(2, 8)}`),
-    projectId: asString(rec.project_id ?? rec.projectId),
-    projectName: asString(rec.project_name ?? rec.projectName, "project"),
-    delegateName: asString(rec.delegate_name ?? rec.delegateName ?? rec.author, "delegate"),
+    id,
+    projectId,
+    projectName,
+    delegateName,
     message: asString(rec.body ?? rec.message ?? rec.text),
     taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
-    createdAt: asIsoTimestamp(rec.created_at ?? rec.createdAt),
+    createdAt,
   };
+}
+
+function extractPipelineStagesMeta(raw: unknown): PipelineStageMeta[] {
+  const rec = asRecord(raw);
+  const inner =
+    rec.pipeline && typeof rec.pipeline === "object" ? asRecord(rec.pipeline) : rec;
+  return asArray(inner.stages).map((stage, idx) => {
+    if (typeof stage === "string") {
+      return { id: stage, label: stage, gateItems: new Map() };
+    }
+    const sRec = asRecord(stage);
+    const id = asString(sRec.id, `stage-${idx}`);
+    const label = asString(sRec.label ?? sRec.name, id);
+    const gateRec = asRecord(sRec.gate);
+    const gateItems = new Map<string, PipelineGateItemMeta>();
+    for (const rawItem of asArray(gateRec.items ?? sRec.items)) {
+      const iRec = asRecord(rawItem);
+      const itemId = asString(iRec.id);
+      if (!itemId) continue;
+      gateItems.set(itemId, {
+        id: itemId,
+        kind: asOptionalString(iRec.kind ?? iRec.type),
+        label: asOptionalString(iRec.label ?? iRec.name),
+        command: asOptionalString(iRec.command),
+        askedOf: asOptionalString(iRec.askedOf ?? iRec.asked_of),
+      });
+    }
+    return { id, label, gateItems };
+  });
 }
 
 export function adaptPipeline(raw: unknown): PipelineSummary {
   const rec = asRecord(raw);
   const inner =
     rec.pipeline && typeof rec.pipeline === "object" ? asRecord(rec.pipeline) : rec;
-  const rawStages = asArray(inner.stages).map((s) =>
-    typeof s === "string" ? s : asString(asRecord(s).name ?? asRecord(s).id),
-  );
+  const stagesMeta = extractPipelineStagesMeta(raw);
   const defaultFor = Array.isArray(rec.defaultFor)
     ? rec.defaultFor.map((item) => asString(item)).filter(Boolean)
     : undefined;
   return {
     id: asString(inner.id ?? inner.name),
-    name: asString(inner.name ?? inner.id),
+    name: asString(inner.label ?? inner.name ?? inner.id),
     description: asOptionalString(inner.description),
-    stages: rawStages.filter(Boolean),
+    stages: stagesMeta.map((s) => s.label).filter(Boolean),
     builtin: typeof rec.builtin === "boolean" ? rec.builtin : undefined,
     defaultFor,
   };
@@ -353,12 +504,9 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
   const rec = asRecord(raw);
   const rawTasks = asArray(rec.tasks).map(adaptTask);
 
-  // Mark any task that has children referencing it via parentKey as a goal
-  const parentKeysWithChildren = new Set<string>();
   const childrenByParent = new Map<string, string[]>();
   for (const task of rawTasks) {
     if (task.parentKey) {
-      parentKeysWithChildren.add(task.parentKey);
       const list = childrenByParent.get(task.parentKey) ?? [];
       list.push(task.key);
       childrenByParent.set(task.parentKey, list);
@@ -367,7 +515,7 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
 
   const tasksWithGoals = rawTasks.map((task) => {
     const inferredChildren = childrenByParent.get(task.key);
-    const isGoal = task.kind === "goal" || parentKeysWithChildren.has(task.key);
+    const isGoal = task.kind === "goal" || childrenByParent.has(task.key);
     return {
       ...task,
       kind: isGoal ? ("goal" as const) : task.kind,
@@ -394,22 +542,14 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
     let delegate = project.delegate;
     if (!delegate) {
       const delegateThread = threads.find(
-        (th) =>
-          th.role.toLowerCase() === "delegate" &&
-          (th.projectId === project.id || th.title.toLowerCase().includes(project.name.toLowerCase())),
+        (th) => th.role.toLowerCase() === "delegate" && th.projectId === project.id,
       );
       if (delegateThread) {
-        const startedMs = new Date(delegateThread.startedAt).getTime();
-        const updatedMs = new Date(delegateThread.updatedAt).getTime();
-        const elapsedSeconds =
-          Number.isFinite(startedMs) && Number.isFinite(updatedMs) && updatedMs > startedMs
-            ? Math.floor((updatedMs - startedMs) / 1000)
-            : 0;
         delegate = {
           name: delegateThread.title,
           status: normalizeDelegateStatus(delegateThread.status),
           startedAt: delegateThread.startedAt,
-          elapsedSeconds,
+          elapsedSeconds: delegateThread.elapsedSeconds ?? 0,
           currentFocus: delegateThread.lastMessagePreview,
         };
       }
@@ -426,12 +566,16 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
     };
   });
 
+  const projectNamesById = new Map(projects.map((p) => [p.id, p.name]));
+
   const tasks = tasksWithGoals.map((task) => ({
     ...task,
     openCardCount: personCards.filter((c) => c.taskKey === task.key).length,
   }));
 
-  const delegateNotes = asArray(rec.delegateNotes).map(adaptDelegateNote);
+  const delegateNotes = asArray(rec.delegateNotes).map((note) =>
+    adaptDelegateNote(note, projectNamesById),
+  );
   const pipelines = asArray(rec.pipelines).map(adaptPipeline);
 
   return {
@@ -485,10 +629,11 @@ function adaptProofsAndEvidence(
     const number = idx + 1;
     const ev = evidenceByNumber.get(number);
     if (typeof item === "string") {
+      // Evidence submitted by a worker is distinct from a verified pass outcome
       return {
         number,
         text: item,
-        status: ev?.evidence || ev?.result ? "passed" : "pending",
+        status: ev?.evidence || ev?.result ? "in_progress" : "pending",
         result: ev?.result,
         evidence: ev?.evidence,
       };
@@ -508,7 +653,7 @@ function adaptProofsAndEvidence(
     } else if (rawStatus === "done" || rawStatus === "met") {
       status = "passed";
     } else if (matchedEv?.evidence || matchedEv?.result || rec.evidence || rec.result) {
-      status = "passed";
+      status = "in_progress";
     }
     return {
       number: critNum,
@@ -581,10 +726,16 @@ function normalizeReviewOutcome(raw: unknown): ReviewOutcome {
   return "pending";
 }
 
+function isPersonTarget(askedOf?: string): boolean {
+  if (!askedOf) return false;
+  const lowered = askedOf.trim().toLowerCase();
+  return lowered === "person" || lowered === "human" || lowered === "user";
+}
+
 function adaptDaemonGateRun(
   raw: unknown,
   idx: number,
-  pipelineStages: string[],
+  stagesMeta: PipelineStageMeta[],
 ): GateRun {
   const rec = asRecord(raw);
   const rawStatus = asString(rec.status ?? rec.outcome, "pending").toLowerCase();
@@ -601,12 +752,9 @@ function adaptDaemonGateRun(
           : "pending";
 
   const stageIndex = typeof rec.stage_index === "number" ? rec.stage_index : undefined;
-  const stageFromPipeline =
-    stageIndex !== undefined && pipelineStages[stageIndex]
-      ? pipelineStages[stageIndex]!
-      : undefined;
+  const stageMeta = stageIndex !== undefined ? stagesMeta[stageIndex] : undefined;
   const stage =
-    stageFromPipeline ??
+    stageMeta?.label ??
     asOptionalString(rec.stage) ??
     (stageIndex !== undefined ? `stage ${stageIndex + 1}` : "gate");
 
@@ -617,10 +765,17 @@ function adaptDaemonGateRun(
     const res = asRecord(rawResult);
     const kind = asString(res.kind).toLowerCase();
     const itemId = asString(res.item_id, `item-${rIdx}`);
-    if (kind === "review") {
+    const gateItem = stageMeta?.gateItems.get(itemId);
+
+    if (kind === "question") {
+      const askedOf = gateItem?.askedOf;
+      const isHumanQuestion = isPersonTarget(askedOf);
+      const reviewerLabel = isHumanQuestion
+        ? asString(res.respondent, "Human question")
+        : asString(res.respondent ?? askedOf ?? gateItem?.label, "Reviewer");
       reviews.push({
         id: itemId,
-        reviewer: asString(res.respondent, "Reviewer"),
+        reviewer: reviewerLabel,
         outcome: normalizeReviewOutcome(res.outcome),
         summary: asString(res.output ?? res.summary),
         findings: Array.isArray(res.findings)
@@ -630,8 +785,8 @@ function adaptDaemonGateRun(
     } else {
       checks.push({
         id: itemId,
-        name: asString(res.name ?? res.item_id, `Check ${rIdx + 1}`),
-        command: asString(res.command ?? res.item_id),
+        name: asString(gateItem?.label ?? res.name ?? res.item_id, `Check ${rIdx + 1}`),
+        command: asString(gateItem?.command ?? res.command ?? res.item_id),
         outcome: normalizeCheckOutcome(res.outcome),
         durationMs: typeof res.duration_ms === "number" ? res.duration_ms : undefined,
         output: asOptionalString(res.output),
@@ -643,8 +798,13 @@ function adaptDaemonGateRun(
     round: asNumber(rec.round, idx + 1),
     stage,
     status,
-    startedAt: asIsoTimestamp(rec.started_at ?? rec.startedAt),
-    finishedAt: rec.finished_at !== undefined ? asIsoTimestamp(rec.finished_at) : undefined,
+    startedAt: asIsoTimestamp(rec.created_at ?? rec.started_at),
+    finishedAt:
+      rec.ended_at !== undefined
+        ? asIsoTimestamp(rec.ended_at)
+        : rec.finished_at !== undefined
+          ? asIsoTimestamp(rec.finished_at)
+          : undefined,
     checks,
     reviews,
   };
@@ -659,7 +819,7 @@ function adaptEvent(raw: unknown, idx: number): FactoryEvent {
     taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
     projectId: asOptionalString(rec.project_id ?? rec.projectId),
     threadId: asOptionalString(rec.threadId ?? rec.thread_id),
-    createdAt: asIsoTimestamp(rec.created_at ?? rec.createdAt),
+    createdAt: asIsoTimestamp(rec.at ?? rec.created_at ?? rec.createdAt),
   };
 }
 
@@ -669,14 +829,14 @@ export function adaptTaskDetail(raw: unknown): TaskDetail {
   const baseTask = adaptTask(taskRec);
 
   const pipelineObj = rec.pipeline ? adaptPipeline(rec.pipeline) : undefined;
+  const stagesMeta = rec.pipeline ? extractPipelineStagesMeta(rec.pipeline) : [];
   const pipeline = pipelineObj?.name || baseTask.pipeline;
-  const pipelineStages = pipelineObj?.stages ?? [];
 
   const stageVal = rec.stage;
   const stage =
     typeof stageVal === "string"
       ? stageVal
-      : asOptionalString(asRecord(stageVal).name) ?? baseTask.stage;
+      : asOptionalString(asRecord(stageVal).label ?? asRecord(stageVal).id) ?? baseTask.stage;
 
   const acceptanceCriteria = adaptProofsAndEvidence(
     taskRec.proofs_json,
@@ -684,14 +844,16 @@ export function adaptTaskDetail(raw: unknown): TaskDetail {
   );
   const dependencies = adaptDependenciesFromJson(taskRec.depends_on_json);
   const gateRuns = asArray(rec.runs).map((run, idx) =>
-    adaptDaemonGateRun(run, idx, pipelineStages),
+    adaptDaemonGateRun(run, idx, stagesMeta),
   );
   const openCards = asArray(rec.cards)
     .map((c) => adaptCard(c, baseTask.projectId))
     .filter((card) => !card.status || card.status === "open");
-  const threads = asArray(rec.threads).map(adaptThread);
+  const threads = asArray(rec.threads).map((t) =>
+    adaptTaskThreadLink(t, baseTask.projectId, baseTask.key),
+  );
   const children = asArray(rec.children).map(adaptTask);
-  const recentEvents = asArray(rec.events).map(adaptEvent);
+  const recentEvents = asArray(rec.recentEvents).map(adaptEvent);
 
   return {
     ...baseTask,
@@ -767,7 +929,9 @@ export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): T
       ? rawLive
       : Boolean(liveObj && (!liveState || liveState.toLowerCase() !== "idle"));
 
-  const status = normalizeThreadStatus(liveState ?? rec.state ?? rec.status ?? (live ? "running" : "idle"));
+  const status = normalizeThreadStatus(
+    liveState ?? rec.state ?? rec.status ?? (live ? "running" : "idle"),
+  );
 
   return {
     source: "live",
@@ -787,77 +951,74 @@ export function formatOperationPayload(
   payload: OperationPayload,
 ): Record<string, unknown> {
   if (name === "create-task") {
-    const p = payload as CreateTaskPayload;
+    const { projectId, pipeline, ...rest } = payload as CreateTaskPayload;
     return {
-      project: p.projectId,
-      title: p.title,
-      brief: p.brief,
-      ...(p.pipeline ? { pipelineId: p.pipeline } : {}),
-      ...(p.parentKey ? { parentKey: p.parentKey } : {}),
-      ...(p.kind ? { kind: p.kind } : {}),
+      ...rest,
+      project: projectId,
+      ...(pipeline ? { pipelineId: pipeline } : {}),
     };
   }
 
   if (name === "create-ticket") {
-    const p = payload as CreateTicketPayload;
+    const { projectId, ...rest } = payload as CreateTicketPayload;
     return {
-      project: p.projectId,
-      title: p.title,
-      request: p.request,
+      ...rest,
+      project: projectId,
     };
   }
 
   if (name === "decide") {
-    const p = payload as DecidePayload;
+    const { cardId, optionId, ...rest } = payload as DecidePayload;
     return {
-      card: p.cardId,
-      option: p.optionId,
-      ...(p.note ? { note: p.note } : {}),
+      ...rest,
+      card: cardId,
+      option: optionId,
     };
   }
 
   if (name === "pause" || name === "resume" || name === "cancel") {
-    const p = payload as TaskKeyPayload;
+    const { taskKey, ...rest } = payload as TaskKeyPayload;
     return {
-      key: p.taskKey,
-      ...(p.reason ? { reason: p.reason } : {}),
+      ...rest,
+      key: taskKey,
     };
   }
 
   if (name === "tell") {
-    const p = payload as TellPayload;
+    const { threadId, text, ...rest } = payload as TellPayload;
     return {
-      thread: p.threadId,
-      text: p.text,
+      ...rest,
+      thread: threadId,
+      text,
     };
   }
 
   if (name === "steer" || name === "message") {
-    const p = payload as SteerOrMessagePayload;
+    const { taskKey, threadId, text, ...rest } = payload as SteerOrMessagePayload;
     return {
-      key: p.taskKey,
-      text: p.text,
-      ...(p.threadId ? { thread: p.threadId } : {}),
+      ...rest,
+      key: taskKey,
+      text,
+      ...(threadId ? { thread: threadId } : {}),
     };
   }
 
   if (name === "swap-thread") {
-    const p = payload as SwapThreadPayload;
+    const { taskKey, threadId, ...rest } = payload as SwapThreadPayload;
     return {
-      ...(p.taskKey ? { task: p.taskKey } : {}),
-      ...(p.threadId ? { thread: p.threadId } : {}),
-      provider: p.provider,
-      model: p.model,
-      reason: p.reason,
+      ...rest,
+      ...(taskKey ? { task: taskKey } : {}),
+      ...(threadId ? { thread: threadId } : {}),
     };
   }
 
   if (name === "tell-person") {
-    const p = payload as TellPersonPayload;
+    const { projectId, taskKey, text, ...rest } = payload as TellPersonPayload;
     return {
-      project: p.projectId,
-      text: p.text,
-      ...(p.taskKey ? { key: p.taskKey } : {}),
+      ...rest,
+      project: projectId,
+      text,
+      ...(taskKey ? { key: taskKey } : {}),
     };
   }
 
@@ -908,7 +1069,7 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
         projectId: asOptionalString(ev.project_id ?? ev.projectId ?? ev.project),
         threadId: asOptionalString(ev.threadId ?? ev.thread_id),
         cardId: asOptionalString(ev.cardId ?? ev.card_id),
-        createdAt: asIsoTimestamp(ev.created_at ?? ev.createdAt, new Date().toISOString()),
+        createdAt: asIsoTimestamp(ev.at ?? ev.created_at ?? ev.createdAt, new Date().toISOString()),
       },
     };
   }
@@ -916,20 +1077,34 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
   if (rec.type === "thread_update") {
     const threadId = asString(rec.threadId ?? rec.thread_id);
     if (!threadId) return null;
-    const rawEntry = rec.entry ?? rec.message;
+    const update = rec.update && typeof rec.update === "object" ? asRecord(rec.update) : rec;
+    const appendedMessages = asArray(update.appendedMessages).map(adaptTranscriptEntry);
+    const rawLive = update.live;
+    const liveObj = rawLive && typeof rawLive === "object" ? asRecord(rawLive) : null;
+    const liveState = liveObj ? asOptionalString(liveObj.state) : undefined;
+    const live =
+      typeof rawLive === "boolean"
+        ? rawLive
+        : liveObj
+          ? !liveState || liveState.toLowerCase() !== "idle"
+          : undefined;
+    const usage = update.usage ? extractTokens(update) : undefined;
+    const statusRaw = liveState ?? update.state ?? update.status;
+
     return {
       type: "thread_update",
       threadId,
-      taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
-      status: rec.state || rec.status ? normalizeThreadStatus(rec.state ?? rec.status) : undefined,
-      totalTokens:
-        typeof rec.totalTokens === "number"
-          ? rec.totalTokens
-          : typeof rec.total_tokens === "number"
-            ? rec.total_tokens
-            : undefined,
-      entry: rawEntry ? adaptTranscriptEntry(rawEntry, 0) : undefined,
-      updatedAt: asIsoTimestamp(rec.updated_at ?? rec.updatedAt, new Date().toISOString()),
+      taskKey: asOptionalString(rec.task_key ?? rec.taskKey ?? update.task_key ?? update.taskKey),
+      status: statusRaw ? normalizeThreadStatus(statusRaw) : undefined,
+      live,
+      usage,
+      totalTokens: usage?.total,
+      appendedMessages: appendedMessages.length > 0 ? appendedMessages : undefined,
+      entry: appendedMessages[appendedMessages.length - 1],
+      updatedAt: asIsoTimestamp(
+        update.updated_at ?? update.updatedAt ?? rec.updated_at ?? rec.updatedAt,
+        new Date().toISOString(),
+      ),
     };
   }
 

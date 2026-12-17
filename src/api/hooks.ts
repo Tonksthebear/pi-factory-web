@@ -76,7 +76,7 @@ export function useBootstrap(): UseQueryResult<BootstrapResponse, Error> {
   const source = useDataSource();
   return useQuery({
     queryKey: factoryQueryKeys.bootstrap(source),
-    queryFn: () => client.getBootstrap(),
+    queryFn: () => client.getBootstrapForSource(source),
     staleTime: 10_000,
   });
 }
@@ -86,7 +86,7 @@ export function useTaskDetail(taskKey: string | null): UseQueryResult<TaskDetail
   const source = useDataSource();
   return useQuery({
     queryKey: factoryQueryKeys.taskDetail(source, taskKey ?? ""),
-    queryFn: () => client.getTaskDetail(taskKey!),
+    queryFn: () => client.getTaskDetailForSource(source, taskKey!),
     enabled: Boolean(taskKey),
     staleTime: 5_000,
   });
@@ -99,7 +99,7 @@ export function useThreadTranscript(
   const source = useDataSource();
   return useQuery({
     queryKey: factoryQueryKeys.threadTranscript(source, threadId ?? ""),
-    queryFn: () => client.getThreadTranscript(threadId!),
+    queryFn: () => client.getThreadTranscriptForSource(source, threadId!),
     enabled: Boolean(threadId),
     staleTime: 3_000,
   });

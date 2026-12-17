@@ -110,6 +110,7 @@ export interface ThreadSummary {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  elapsedSeconds?: number;
   startedAt: string;
   updatedAt: string;
   lastMessagePreview?: string;
@@ -246,34 +247,42 @@ export interface CreateTaskPayload {
   pipeline?: string;
   parentKey?: string;
   kind?: TaskKind;
+  proof?: string[];
+  start?: boolean;
+  [key: string]: unknown;
 }
 
 export interface CreateTicketPayload {
   projectId: string;
   title: string;
   request: string;
+  [key: string]: unknown;
 }
 
 export interface DecidePayload {
   cardId: string;
   optionId: string;
   note?: string;
+  [key: string]: unknown;
 }
 
 export interface TaskKeyPayload {
   taskKey: string;
   reason?: string;
+  [key: string]: unknown;
 }
 
 export interface TellPayload {
   threadId: string;
   text: string;
+  [key: string]: unknown;
 }
 
 export interface SteerOrMessagePayload {
   taskKey: string;
   text: string;
   threadId?: string;
+  [key: string]: unknown;
 }
 
 export interface SwapThreadPayload {
@@ -282,12 +291,16 @@ export interface SwapThreadPayload {
   provider: string;
   model: string;
   reason: string;
+  role?: string;
+  requestId?: string;
+  [key: string]: unknown;
 }
 
 export interface TellPersonPayload {
   projectId: string;
   text: string;
   taskKey?: string;
+  [key: string]: unknown;
 }
 
 export type OperationPayload =
@@ -344,7 +357,10 @@ export interface WsThreadUpdateFrame {
   threadId: string;
   taskKey?: string;
   status?: ThreadStatus;
+  live?: boolean;
   totalTokens?: number;
+  usage?: { input: number; output: number; total: number };
+  appendedMessages?: TranscriptEntry[];
   entry?: TranscriptEntry;
   updatedAt: string;
 }

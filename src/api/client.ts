@@ -162,10 +162,25 @@ export class FactoryClient {
   private canFallbackOnError(error: unknown): boolean {
     if (!this.allowDemoFallback || this.explicitDemoMode) return false;
     if (error instanceof FactoryApiError) {
-      if (error.status === 401 || error.status === 403) return false;
       return error.status >= 502;
     }
-    return true;
+    return error instanceof TypeError;
+  }
+
+  async getBootstrapForSource(source: DataSource): Promise<BootstrapResponse> {
+    if (source === "demo") {
+      return this.demoStore.getBootstrap();
+    }
+    try {
+      const raw = await this.requestJson<unknown>("/api/bootstrap");
+      this.setOfflineFallback(false);
+      return adaptBootstrap(raw);
+    } catch (error) {
+      if (this.canFallbackOnError(error)) {
+        this.setOfflineFallback(true);
+      }
+      throw error;
+    }
   }
 
   async getBootstrap(): Promise<BootstrapResponse> {
@@ -185,22 +200,30 @@ export class FactoryClient {
     }
   }
 
-  async getTaskDetail(key: string): Promise<TaskDetail> {
-    if (this.isDemoMode()) {
+  async getTaskDetailForSource(source: DataSource, key: string): Promise<TaskDetail> {
+    if (source === "demo") {
       return this.demoStore.getTaskDetail(key);
     }
     const raw = await this.requestJson<unknown>(`/api/tasks/${encodeURIComponent(key)}`);
     return adaptTaskDetail(raw);
   }
 
-  async getThreadTranscript(id: string): Promise<ThreadTranscript> {
-    if (this.isDemoMode()) {
+  async getTaskDetail(key: string): Promise<TaskDetail> {
+    return this.getTaskDetailForSource(this.getDataSource(), key);
+  }
+
+  async getThreadTranscriptForSource(source: DataSource, id: string): Promise<ThreadTranscript> {
+    if (source === "demo") {
       return this.demoStore.getThreadTranscript(id);
     }
     const raw = await this.requestJson<unknown>(
       `/api/threads/${encodeURIComponent(id)}/transcript`,
     );
     return adaptThreadTranscript(raw, id);
+  }
+
+  async getThreadTranscript(id: string): Promise<ThreadTranscript> {
+    return this.getThreadTranscriptForSource(this.getDataSource(), id);
   }
 
   async runOperation(
@@ -303,6 +326,7 @@ export class FactoryClient {
       );
       attempt += 1;
       updateState("reconnecting");
+      if (closed) return;
       reconnectTimer = setTimeout(() => {
         if (closed) return;
         reconnectTimer = null;
@@ -313,6 +337,7 @@ export class FactoryClient {
     const connect = () => {
       if (closed) return;
       updateState(attempt === 0 ? "connecting" : "reconnecting");
+      if (closed) return;
       try {
         socket = new WebSocketCtor(this.wsUrl());
       } catch {
@@ -329,6 +354,7 @@ export class FactoryClient {
         attempt = 0;
         this.setOfflineFallback(false);
         updateState("connected");
+        if (closed) return;
         if (subscribedThreadId) {
           sendFrame({ type: "subscribe_thread", threadId: subscribedThreadId });
         }

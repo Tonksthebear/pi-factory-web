@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import type { PipelineSummary, ProjectSummary, TaskSummary } from "../api";
+import type { DataSource, PipelineSummary, ProjectSummary, TaskSummary } from "../api";
 import { Button } from "./ui/Button";
 import { ModalDialog } from "./ui/Dialog";
 
@@ -7,6 +7,7 @@ export type CreateDialogMode = "task" | "ticket" | null;
 
 export interface CreateItemDialogProps {
   mode: CreateDialogMode;
+  source?: DataSource;
   projects: ProjectSummary[];
   pipelines: PipelineSummary[];
   goals: TaskSummary[];
@@ -19,16 +20,19 @@ export interface CreateItemDialogProps {
     brief: string;
     pipeline?: string;
     parentKey?: string;
+    source?: DataSource;
   }) => Promise<void>;
   onCreateTicket: (input: {
     projectId: string;
     title: string;
     request: string;
+    source?: DataSource;
   }) => Promise<void>;
 }
 
 export function CreateItemDialog({
   mode,
+  source,
   projects,
   pipelines,
   goals,
@@ -44,17 +48,27 @@ export function CreateItemDialog({
   const [pipeline, setPipeline] = useState(pipelines[0]?.id ?? "");
   const [parentKey, setParentKey] = useState("");
   const prevModeRef = useRef<CreateDialogMode>(null);
+  const openedSourceRef = useRef<DataSource | undefined>(undefined);
 
   useEffect(() => {
     if (mode && prevModeRef.current !== mode) {
+      openedSourceRef.current = source;
       setProjectId(defaultProjectId ?? projects[0]?.id ?? "");
       setTitle("");
       setBody("");
       setPipeline(pipelines[0]?.id ?? "");
       setParentKey("");
+    } else if (!mode) {
+      openedSourceRef.current = undefined;
     }
     prevModeRef.current = mode;
-  }, [mode, defaultProjectId, projects, pipelines]);
+  }, [mode, source, defaultProjectId, projects, pipelines]);
+
+  useEffect(() => {
+    if (mode && openedSourceRef.current && source && source !== openedSourceRef.current) {
+      onClose();
+    }
+  }, [mode, source, onClose]);
 
   useEffect(() => {
     if (!mode) return;
@@ -73,6 +87,7 @@ export function CreateItemDialog({
     event.preventDefault();
     if (!projectId || !title.trim() || !body.trim() || submitting) return;
 
+    const boundSource = openedSourceRef.current ?? source;
     if (isTask) {
       await onCreateTask({
         projectId,
@@ -80,12 +95,14 @@ export function CreateItemDialog({
         brief: body.trim(),
         pipeline: pipeline || undefined,
         parentKey: parentKey || undefined,
+        source: boundSource,
       });
     } else {
       await onCreateTicket({
         projectId,
         title: title.trim(),
         request: body.trim(),
+        source: boundSource,
       });
     }
     onClose();

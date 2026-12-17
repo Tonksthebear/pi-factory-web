@@ -15,6 +15,7 @@ import {
   useOperationMutation,
   type CardItem,
   type ConnectionState,
+  type DataSource,
   type WsFrame,
 } from "../api";
 import { useIsDesktop } from "../lib/media";
@@ -216,12 +217,12 @@ export function Workspace() {
   );
 
   const handleSendMessage = useCallback(
-    async (threadId: string, text: string) => {
+    async (threadId: string, text: string, boundSource?: DataSource) => {
       try {
         await opMutation.mutateAsync({
           name: "tell",
           payload: { threadId, text },
-          source: dataSource,
+          source: boundSource ?? dataSource,
         });
         toast.success("Message sent");
       } catch (err) {
@@ -239,12 +240,14 @@ export function Workspace() {
       brief: string;
       pipeline?: string;
       parentKey?: string;
+      source?: DataSource;
     }) => {
+      const { source: boundSource, ...payload } = input;
       try {
         const res = await opMutation.mutateAsync({
           name: "create-task",
-          payload: input,
-          source: dataSource,
+          payload,
+          source: boundSource ?? dataSource,
         });
         toast.success(res.taskKey ? `Created task ${res.taskKey}` : "Task created");
         if (res.taskKey) {
@@ -259,12 +262,13 @@ export function Workspace() {
   );
 
   const handleCreateTicket = useCallback(
-    async (input: { projectId: string; title: string; request: string }) => {
+    async (input: { projectId: string; title: string; request: string; source?: DataSource }) => {
+      const { source: boundSource, ...payload } = input;
       try {
         const res = await opMutation.mutateAsync({
           name: "create-ticket",
-          payload: input,
-          source: dataSource,
+          payload,
+          source: boundSource ?? dataSource,
         });
         toast.success(res.taskKey ? `Created ticket ${res.taskKey}` : "Ticket created");
         if (res.taskKey) {
@@ -486,6 +490,7 @@ export function Workspace() {
           <Panel defaultSize={28} minSize={18} maxSize={45} className="min-w-0">
             <ThreadPane
               thread={selectedThread}
+              source={dataSource}
               onClose={selectedThread ? () => setSelectedThreadId(null) : undefined}
               onOpenTask={handleSelectTask}
               onSendMessage={handleSendMessage}
@@ -536,6 +541,7 @@ export function Workspace() {
               selectedThread ? (
                 <ThreadPane
                   thread={selectedThread}
+                  source={dataSource}
                   showBackButton
                   onClose={() => setSelectedThreadId(null)}
                   onOpenTask={handleSelectTask}
@@ -591,6 +597,7 @@ export function Workspace() {
 
       <CreateItemDialog
         mode={createMode}
+        source={dataSource}
         projects={projects}
         pipelines={pipelines}
         goals={goals}

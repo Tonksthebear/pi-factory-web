@@ -7,6 +7,7 @@ export {
   adaptProject,
   adaptTask,
   adaptTaskDetail,
+  adaptTaskThreadLink,
   adaptThread,
   adaptThreadTranscript,
   adaptTranscriptEntry,

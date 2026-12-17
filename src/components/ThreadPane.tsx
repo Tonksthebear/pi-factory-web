@@ -1,6 +1,6 @@
 import { IconArrowLeft, IconCpu, IconSend, IconTerminal2, IconX } from "@tabler/icons-react";
 import { useState, type FormEvent } from "react";
-import { useThreadTranscript, type ThreadSummary } from "../api";
+import { useThreadTranscript, type DataSource, type ThreadSummary } from "../api";
 import { formatShortTime, formatTokens } from "../lib/format";
 import { cn } from "../lib/utils";
 import { threadStatusVariant } from "./statusHelpers";
@@ -9,14 +9,16 @@ import { Button } from "./ui/Button";
 
 export interface ThreadPaneProps {
   thread: ThreadSummary | null;
+  source?: DataSource;
   showBackButton?: boolean;
   onClose?: () => void;
   onOpenTask: (taskKey: string) => void;
-  onSendMessage: (threadId: string, message: string) => Promise<void>;
+  onSendMessage: (threadId: string, message: string, source?: DataSource) => Promise<void>;
 }
 
 export function ThreadPane({
   thread,
+  source,
   showBackButton = false,
   onClose,
   onOpenTask,
@@ -44,31 +46,33 @@ export function ThreadPane({
   }
 
   const threadId = thread.id;
-  const draft = draftsByThread[threadId] ?? "";
-  const sending = Boolean(pendingThreads[threadId]);
+  const draftKey = `${source ?? "live"}:${threadId}`;
+  const draft = draftsByThread[draftKey] ?? "";
+  const sending = Boolean(pendingThreads[draftKey]);
 
   const setDraft = (value: string) => {
-    setDraftsByThread((prev) => ({ ...prev, [threadId]: value }));
+    setDraftsByThread((prev) => ({ ...prev, [draftKey]: value }));
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
-    setPendingThreads((prev) => ({ ...prev, [threadId]: true }));
+    const boundSource = source;
+    setPendingThreads((prev) => ({ ...prev, [draftKey]: true }));
     try {
-      await onSendMessage(threadId, trimmed);
+      await onSendMessage(threadId, trimmed, boundSource);
       setDraftsByThread((prev) => {
-        if ((prev[threadId] ?? "").trim() !== trimmed) return prev;
-        return { ...prev, [threadId]: "" };
+        if ((prev[draftKey] ?? "").trim() !== trimmed) return prev;
+        return { ...prev, [draftKey]: "" };
       });
     } catch {
       // Keep the draft intact when delivery fails
     } finally {
       setPendingThreads((prev) => {
-        if (!prev[threadId]) return prev;
+        if (!prev[draftKey]) return prev;
         const next = { ...prev };
-        delete next[threadId];
+        delete next[draftKey];
         return next;
       });
     }

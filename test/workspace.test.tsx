@@ -308,7 +308,7 @@ describe("pi-factory workspace UI", () => {
       title: "Agent internal check",
       summary: "Held by agent",
       question: "Check index",
-      holder: "agent",
+      holder_kind: "agent",
       status: "open",
       options_json: "[]",
     });
@@ -337,7 +337,7 @@ describe("pi-factory workspace UI", () => {
       title: "Approve database index",
       summary: "Needs human approval",
       question: "Approve index?",
-      holder: "person",
+      holder_kind: "person",
       status: "open",
       options_json: JSON.stringify([{ id: "yes", label: "Yes" }]),
     });
