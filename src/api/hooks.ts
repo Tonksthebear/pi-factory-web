@@ -102,7 +102,6 @@ export function useTaskDetail(taskKey: string | null): UseQueryResult<TaskDetail
 interface ThreadSyncRecord {
   revision: number;
   bufferedUpdates: WsThreadUpdateFrame[];
-  hasWsSnapshot: boolean;
 }
 
 const threadSyncByClient = new WeakMap<QueryClient, Map<string, ThreadSyncRecord>>();
@@ -115,7 +114,7 @@ function getThreadSync(queryClient: QueryClient, threadId: string): ThreadSyncRe
   }
   let rec = map.get(threadId);
   if (!rec) {
-    rec = { revision: 0, bufferedUpdates: [], hasWsSnapshot: false };
+    rec = { revision: 0, bufferedUpdates: [] };
     map.set(threadId, rec);
   }
   return rec;
@@ -138,21 +137,28 @@ export function useThreadTranscript(
       const startRevision = sync.revision;
       const fetched = await client.getThreadTranscriptForSource(source, id);
 
-      // If WS already delivered thread_subscribed or newer updates while HTTP was in flight,
-      // merge instead of overwriting newer live data with a stale HTTP snapshot.
       const existing = queryClient.getQueryData<ThreadTranscript>(
         factoryQueryKeys.threadTranscript("live", id),
       );
-      if (existing && (sync.hasWsSnapshot || sync.revision > startRevision)) {
+
+      // If WS delivered thread_subscribed or thread_update WHILE this HTTP request was in flight,
+      // keep the newer WS live state/status/tokens and preserve older HTTP rows ahead of newer WS rows.
+      if (existing && sync.revision > startRevision) {
         return {
           ...fetched,
           ...existing,
-          entries: mergeTranscriptEntries(fetched.entries, existing.entries),
+          entries: mergeOrderedTranscriptEntries(fetched.entries, existing.entries),
         };
       }
 
-      // Apply any thread_update frames that arrived before this snapshot entered the cache.
-      let result = fetched;
+      // Otherwise this HTTP response is a fresh snapshot: preserve any older history already in cache
+      // and replay any buffered updates that arrived before the first snapshot.
+      let result: ThreadTranscript = existing
+        ? {
+            ...fetched,
+            entries: mergeOrderedTranscriptEntries(existing.entries, fetched.entries),
+          }
+        : fetched;
       if (sync.bufferedUpdates.length > 0) {
         const pending = sync.bufferedUpdates.splice(0, sync.bufferedUpdates.length);
         for (const frame of pending) {
@@ -246,28 +252,56 @@ function mergeTranscriptEntries(
   return next;
 }
 
+/**
+ * Merges an older/baseline entry list with a newer/recent entry list while preserving
+ * chronological order: entries from `older` that precede `newer` remain at the front,
+ * matching IDs or `toolCallId`s are updated in place, and newer rows follow at the end.
+ */
+function mergeOrderedTranscriptEntries(
+  older: TranscriptEntry[],
+  newer: TranscriptEntry[],
+): TranscriptEntry[] {
+  if (older.length === 0) return [...newer];
+  if (newer.length === 0) return [...older];
+  return mergeTranscriptEntries(older, newer);
+}
+
 function applyUpdateToTranscript(
   prev: ThreadTranscript,
   frame: WsThreadUpdateFrame,
 ): ThreadTranscript {
   const appended = frame.appendedMessages ?? (frame.entry ? [frame.entry] : []);
+  const hasLiveUpdate = frame.liveState !== undefined || frame.live !== undefined;
   const nextLiveState =
     frame.liveState !== undefined
       ? frame.liveState
       : frame.live === false
         ? undefined
         : prev.liveState;
+
+  let nextActiveTool: string | undefined;
+  if (hasLiveUpdate) {
+    if (frame.live === false) {
+      nextActiveTool = undefined;
+    } else if (frame.liveState?.activeTools !== undefined) {
+      // Authoritative tool list from liveState (empty array clears any previous tool)
+      const running = frame.liveState.activeTools.find(
+        (t) => !t.status || t.status === "running",
+      );
+      nextActiveTool = running?.name;
+    } else {
+      nextActiveTool = frame.activeTool;
+    }
+  } else {
+    nextActiveTool = frame.activeTool !== undefined ? frame.activeTool : prev.activeTool;
+  }
+
   return {
     ...prev,
     status: frame.status ?? prev.status,
     live: frame.live !== undefined ? frame.live : prev.live,
     liveState: nextLiveState,
-    activeTool:
-      frame.activeTool !== undefined
-        ? frame.activeTool
-        : frame.live === false
-          ? undefined
-          : nextLiveState?.activeTools?.[0]?.name ?? prev.activeTool,
+    activeTool: nextActiveTool,
     inputTokens: frame.usage?.input ?? prev.inputTokens,
     outputTokens: frame.usage?.output ?? prev.outputTokens,
     totalTokens: frame.usage?.total ?? frame.totalTokens ?? prev.totalTokens,
@@ -281,9 +315,19 @@ export function applyThreadSubscribedToCache(
 ): void {
   const sync = getThreadSync(queryClient, frame.threadId);
   sync.revision += 1;
-  sync.hasWsSnapshot = true;
 
-  let transcript = frame.transcript;
+  const existing = queryClient.getQueryData<ThreadTranscript>(
+    factoryQueryKeys.threadTranscript("live", frame.threadId),
+  );
+
+  // Preserve older history outside the daemon's recent snapshot on reconnect
+  let transcript: ThreadTranscript = existing
+    ? {
+        ...frame.transcript,
+        entries: mergeOrderedTranscriptEntries(existing.entries, frame.transcript.entries),
+      }
+    : frame.transcript;
+
   if (sync.bufferedUpdates.length > 0) {
     const pending = sync.bufferedUpdates.splice(0, sync.bufferedUpdates.length);
     for (const update of pending) {
@@ -339,6 +383,24 @@ export function applyThreadUpdateToCache(
       };
     },
   );
+}
+
+function handleTranscriptWsFrame(queryClient: QueryClient, frame: WsFrame): void {
+  if (frame.type === "thread_subscribed") {
+    applyThreadSubscribedToCache(queryClient, frame);
+  } else if (frame.type === "thread_update") {
+    applyThreadUpdateToCache(queryClient, frame);
+    if (!frame.appendedMessages && !frame.entry && !frame.liveState) {
+      void queryClient.invalidateQueries({
+        queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
+      });
+    }
+    if (frame.taskKey) {
+      void queryClient.invalidateQueries({
+        queryKey: factoryQueryKeys.taskDetail("live", frame.taskKey),
+      });
+    }
+  }
 }
 
 export interface ThreadSubscriptionController {
@@ -429,20 +491,8 @@ export function useFactoryRealtime(
               queryKey: factoryQueryKeys.threadTranscript("live", frame.event.threadId),
             });
           }
-        } else if (frame.type === "thread_subscribed") {
-          applyThreadSubscribedToCache(queryClient, frame);
-        } else if (frame.type === "thread_update") {
-          applyThreadUpdateToCache(queryClient, frame);
-          if (!frame.appendedMessages && !frame.entry && !frame.liveState) {
-            void queryClient.invalidateQueries({
-              queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
-            });
-          }
-          if (frame.taskKey) {
-            void queryClient.invalidateQueries({
-              queryKey: factoryQueryKeys.taskDetail("live", frame.taskKey),
-            });
-          }
+        } else if (frame.type === "thread_subscribed" || frame.type === "thread_update") {
+          handleTranscriptWsFrame(queryClient, frame);
         }
         onFrameRef.current?.(frame);
       },
@@ -514,16 +564,7 @@ export function useThreadSubscription(threadId: string | null): void {
 
     const handle = client.connectWebSocket({
       onFrame: (frame) => {
-        if (frame.type === "thread_subscribed") {
-          applyThreadSubscribedToCache(queryClient, frame);
-        } else if (frame.type === "thread_update") {
-          applyThreadUpdateToCache(queryClient, frame);
-          if (!frame.appendedMessages && !frame.entry && !frame.liveState) {
-            void queryClient.invalidateQueries({
-              queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
-            });
-          }
-        }
+        handleTranscriptWsFrame(queryClient, frame);
       },
     });
     handle.subscribeThread(threadId);

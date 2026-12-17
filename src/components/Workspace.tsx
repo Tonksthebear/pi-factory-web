@@ -80,7 +80,8 @@ export function Workspace() {
   const [consoleZoomed, setConsoleZoomed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createMode, setCreateMode] = useState<CreateDialogMode>(null);
-  const [busyCardId, setBusyCardId] = useState<string | null>(null);
+  const [busyCardIds, setBusyCardIds] = useState<Record<string, boolean>>({});
+  const busyCardId = useMemo(() => Object.keys(busyCardIds)[0] ?? null, [busyCardIds]);
 
   const handleWsFrame = useCallback((frame: WsFrame) => {
     if (frame.type !== "event") return;
@@ -209,7 +210,7 @@ export function Workspace() {
 
   const handleDecideCard = useCallback(
     async (card: CardItem, optionId: string, note?: string): Promise<boolean> => {
-      setBusyCardId(card.id);
+      setBusyCardIds((prev) => ({ ...prev, [card.id]: true }));
       try {
         const res = await opMutation.mutateAsync({
           name: "decide",
@@ -222,7 +223,12 @@ export function Workspace() {
         toast.error(err instanceof Error ? err.message : "Failed to record decision");
         return false;
       } finally {
-        setBusyCardId(null);
+        setBusyCardIds((prev) => {
+          if (!prev[card.id]) return prev;
+          const next = { ...prev };
+          delete next[card.id];
+          return next;
+        });
       }
     },
     [dataSource, opMutation],
@@ -540,7 +546,7 @@ export function Workspace() {
               thread={selectedThread}
               task={selectedThreadTask}
               openCards={allCards}
-              busyCardId={busyCardId}
+              busyCardIds={busyCardIds}
               source={dataSource}
               zoomed={consoleZoomed}
               onToggleZoom={() => setConsoleZoomed((prev) => !prev)}

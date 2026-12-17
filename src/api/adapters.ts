@@ -940,6 +940,20 @@ function extractArgs(raw: unknown): Record<string, unknown> | string | undefined
   return undefined;
 }
 
+function normalizeLiveToolStatus(
+  raw: unknown,
+  isError?: boolean,
+): LiveToolCall["status"] {
+  const val = asOptionalString(raw)?.toLowerCase();
+  if (val === "running" || val === "done" || val === "error" || val === "waiting") {
+    return val;
+  }
+  if (val === "completed" || val === "ok" || val === "success") return "done";
+  if (val === "failed" || isError) return "error";
+  if (val === "pending" || val === "queued") return "waiting";
+  return undefined;
+}
+
 function adaptLiveToolCall(raw: unknown): LiveToolCall | null {
   if (typeof raw === "string" && raw.trim().length > 0) {
     return { name: raw.trim() };
@@ -949,11 +963,16 @@ function adaptLiveToolCall(raw: unknown): LiveToolCall | null {
   const name = asOptionalString(rec.name ?? rec.toolName ?? rec.tool_name);
   if (!name) return null;
   return {
-    id: asOptionalString(rec.id ?? rec.toolCallId ?? rec.tool_call_id),
+    id: asOptionalString(rec.callId ?? rec.call_id ?? rec.id ?? rec.toolCallId ?? rec.tool_call_id),
     name,
     args: extractArgs(rec.args ?? rec.arguments ?? rec.input),
     summary: asOptionalString(rec.summary ?? rec.title),
-    startedAt: rec.startedAt || rec.started_at ? asIsoTimestamp(rec.startedAt ?? rec.started_at) : undefined,
+    status: normalizeLiveToolStatus(rec.status, asBoolean(rec.isError ?? rec.is_error, false)),
+    output: asOptionalString(rec.output ?? rec.stdout ?? rec.result),
+    stderr: asOptionalString(rec.stderr),
+    diff: asOptionalString(rec.diff ?? rec.patch),
+    startedAt:
+      rec.startedAt || rec.started_at ? asIsoTimestamp(rec.startedAt ?? rec.started_at) : undefined,
   };
 }
 
@@ -978,10 +997,10 @@ export function adaptLiveState(rawLive: unknown): {
   const rawTools = liveObj.activeTools ?? liveObj.active_tools;
   let activeTools: LiveToolCall[] | undefined;
   if (Array.isArray(rawTools)) {
-    const parsed = rawTools
+    // Preserve empty array explicitly so an authoritative `activeTools: []` clears stale tools
+    activeTools = rawTools
       .map(adaptLiveToolCall)
       .filter((t): t is LiveToolCall => t !== null);
-    if (parsed.length > 0) activeTools = parsed;
   } else {
     const singular = adaptLiveToolCall(
       liveObj.activeTool ?? liveObj.active_tool ?? liveObj.toolName,
@@ -989,25 +1008,29 @@ export function adaptLiveState(rawLive: unknown): {
     if (singular) activeTools = [singular];
   }
 
+  const runningTools = (activeTools ?? []).filter(
+    (t) => !t.status || t.status === "running",
+  );
   const hasActiveStreaming = Boolean(
-    streamingText || streamingThinking || (activeTools && activeTools.length > 0),
+    streamingText || streamingThinking || runningTools.length > 0,
   );
   const live = Boolean(
-    hasActiveStreaming || (state && state.toLowerCase() !== "idle" && state.toLowerCase() !== "completed"),
+    hasActiveStreaming ||
+      (state && state.toLowerCase() !== "idle" && state.toLowerCase() !== "completed"),
   );
 
   const liveState: ThreadLiveState = {
     ...(state ? { state } : {}),
     ...(streamingText ? { streamingText } : {}),
     ...(streamingThinking ? { streamingThinking } : {}),
-    ...(activeTools ? { activeTools } : {}),
+    ...(activeTools !== undefined ? { activeTools } : {}),
   };
 
   return {
     live,
     liveState,
     status: state ? normalizeThreadStatus(state) : hasActiveStreaming ? "running" : undefined,
-    activeTool: activeTools?.[0]?.name,
+    activeTool: runningTools[0]?.name,
   };
 }
 
@@ -1094,7 +1117,7 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
     ),
     content,
     summary: asOptionalString(rec.summary ?? rec.title),
-    toolCallId: asOptionalString(rec.toolCallId ?? rec.tool_call_id ?? rec.callId),
+    toolCallId: asOptionalString(rec.toolCallId ?? rec.tool_call_id ?? rec.callId ?? rec.call_id),
     toolName: asOptionalString(rec.toolName ?? rec.tool_name ?? rec.name),
     args,
     output,
@@ -1203,7 +1226,9 @@ export function adaptTranscriptEntries(rawMessages: unknown[]): TranscriptEntry[
               });
             }
           } else if (bType === "tool_use" || bType === "tool_call" || bType === "toolcall") {
-            const tcId = asOptionalString(b.id ?? b.toolCallId ?? b.tool_call_id);
+            const tcId = asOptionalString(
+              b.callId ?? b.call_id ?? b.id ?? b.toolCallId ?? b.tool_call_id,
+            );
             const tcEntry: TranscriptEntry = {
               id: `${baseId}:tool:${tcId ?? bIdx}`,
               timestamp,
@@ -1213,7 +1238,7 @@ export function adaptTranscriptEntries(rawMessages: unknown[]): TranscriptEntry[
               toolName: asOptionalString(b.name ?? b.toolName ?? b.tool_name),
               args: extractArgs(b.input ?? b.args ?? b.arguments),
               content: "",
-              status: normalizeEntryStatus(b.status) ?? "running",
+              status: normalizeEntryStatus(b.status),
             };
             if (tcId) toolIndexByCallId.set(tcId, entries.length);
             entries.push(tcEntry);
@@ -1259,7 +1284,9 @@ export function adaptTranscriptEntries(rawMessages: unknown[]): TranscriptEntry[
 
       for (const [tcIdx, rawTc] of rawToolCalls.entries()) {
         const tc = asRecord(rawTc);
-        const tcId = asOptionalString(tc.id ?? tc.toolCallId ?? tc.tool_call_id);
+        const tcId = asOptionalString(
+          tc.callId ?? tc.call_id ?? tc.id ?? tc.toolCallId ?? tc.tool_call_id,
+        );
         const tcEntry: TranscriptEntry = {
           id: `${baseId}:tool:${tcId ?? tcIdx}`,
           timestamp,
@@ -1285,7 +1312,7 @@ export function adaptTranscriptEntries(rawMessages: unknown[]): TranscriptEntry[
                 ? tc.exit_code
                 : undefined,
           content: asString(tc.content),
-          status: normalizeEntryStatus(tc.status, asBoolean(tc.isError ?? tc.is_error, false)) ?? "running",
+          status: normalizeEntryStatus(tc.status, asBoolean(tc.isError ?? tc.is_error, false)),
         };
         if (tcId) toolIndexByCallId.set(tcId, entries.length);
         entries.push(tcEntry);

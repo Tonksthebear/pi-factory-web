@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   FactoryClient,
   FactoryClientProvider,
@@ -9,7 +9,8 @@ import {
   type ThreadSummary,
 } from "../src/api";
 import { App } from "../src/App";
-import { classifyDiffLines, CodeBlock, RichTranscriptText } from "../src/components/CodeBlock";
+import { classifyDiffLines, CodeBlock } from "../src/components/CodeBlock";
+import { parseMarkdownBlocks, RichTranscriptText } from "../src/components/RichTranscriptText";
 import { resolveComposerRoute, ThreadConsole } from "../src/components/ThreadConsole";
 import { ThemeProvider, useTheme } from "../src/lib/theme";
 
@@ -127,8 +128,8 @@ afterEach(() => {
   document.documentElement.removeAttribute("data-theme");
 });
 
-describe("CodeBlock Markdown blocks, Shiki highlighting, and unified diff classification", () => {
-  it("highlights backtick and tilde fences, renders Markdown headings/lists/quotes, and adapts to light/dark themes", () => {
+describe("CodeBlock & RichTranscriptText: Markdown blocks, fence indent, Shiki, and multi-file diffs", () => {
+  it("highlights backtick/tilde fences, preserves 4-space indented backticks inside source, and classifies multi-file diffs without git headers", () => {
     window.localStorage.setItem("pi-factory-theme", "light");
 
     const markdown = [
@@ -143,7 +144,47 @@ describe("CodeBlock Markdown blocks, Shiki highlighting, and unified diff classi
       "~~~ts",
       "const tildeFence = true;",
       "~~~",
+      "",
+      "```ts",
+      "const template = [",
+      "    ```",
+      "  'still inside code'",
+      "];",
+      "```",
     ].join("\n");
+
+    const parsed = parseMarkdownBlocks(markdown);
+    const codeBlocks = parsed.filter((b) => b.type === "code");
+    expect(codeBlocks).toHaveLength(2);
+    expect(codeBlocks[1]!.content).toContain("    ```");
+    expect(codeBlocks[1]!.content).toContain("'still inside code'");
+
+    // Multi-file unified diff WITHOUT `diff --git` headers: hunk counts detect end of hunk 1
+    const multiFileDiff = [
+      "--- a/first.ts",
+      "+++ b/first.ts",
+      "@@ -1,1 +1,1 @@",
+      "---count;",
+      "+++count;",
+      "--- a/second.ts",
+      "+++ b/second.ts",
+      "@@ -1,1 +1,1 @@",
+      "-oldVal",
+      "+newVal",
+    ].join("\n");
+
+    expect(classifyDiffLines(multiFileDiff.split("\n"))).toEqual([
+      "meta",
+      "meta",
+      "hunk",
+      "remove",
+      "add",
+      "meta",
+      "meta",
+      "hunk",
+      "remove",
+      "add",
+    ]);
 
     function Harness() {
       const { toggleTheme } = useTheme();
@@ -153,17 +194,7 @@ describe("CodeBlock Markdown blocks, Shiki highlighting, and unified diff classi
             Toggle theme
           </button>
           <RichTranscriptText content={markdown} />
-          <CodeBlock
-            code={[
-              "diff --git a/src/counter.ts b/src/counter.ts",
-              "--- a/src/counter.ts",
-              "+++ b/src/counter.ts",
-              "@@ -1,2 +1,2 @@",
-              "---count;",
-              "+++count;",
-            ].join("\n")}
-            lang="diff"
-          />
+          <CodeBlock code={multiFileDiff} lang="diff" />
         </div>
       );
     }
@@ -174,44 +205,25 @@ describe("CodeBlock Markdown blocks, Shiki highlighting, and unified diff classi
       </ThemeProvider>,
     );
 
-    // Markdown block structure
     expect(screen.getByRole("heading", { level: 2, name: "Summary" })).toBeInTheDocument();
     expect(container.querySelectorAll("ul li")).toHaveLength(2);
     expect(container.querySelectorAll("ol li")).toHaveLength(1);
     expect(container.querySelector("blockquote")).toHaveTextContent("Quoted note");
 
-    // Shiki tilde fence + unified diff
     const blocks = container.querySelectorAll("[data-shiki-block='true']");
-    expect(blocks).toHaveLength(2);
+    expect(blocks).toHaveLength(3);
     expect(blocks[0]).toHaveAttribute("data-shiki-lang", "typescript");
     expect(blocks[0]).toHaveAttribute("data-shiki-theme", "github-light");
-    expect(blocks[1]).toHaveAttribute("data-diff", "true");
-
-    // Hunk lines starting with +++ or --- are classified as add/remove, NOT meta
-    const diffLines = blocks[1]!.querySelectorAll("[data-diff-line]");
-    expect(Array.from(diffLines).map((el) => el.getAttribute("data-diff-line"))).toEqual([
-      "meta",
-      "meta",
-      "meta",
-      "hunk",
-      "remove",
-      "add",
-    ]);
-    expect(classifyDiffLines(["--- a/x.ts", "+++ b/x.ts", "@@ -1 +1 @@", "+++count"])).toEqual([
-      "meta",
-      "meta",
-      "hunk",
-      "add",
-    ]);
+    expect(blocks[2]).toHaveAttribute("data-diff", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle theme" }));
     expect(blocks[0]).toHaveAttribute("data-shiki-theme", "github-dark");
-    expect(blocks[1]).toHaveAttribute("data-shiki-theme", "github-dark");
+    expect(blocks[2]).toHaveAttribute("data-shiki-theme", "github-dark");
   });
 });
 
 describe("ThreadConsole daemon contract, live state, virtualization, and workspace integration", () => {
-  it("renders daemon thinking + toolCalls + toolResult linked by toolCallId and streams ThreadLiveState", async () => {
+  it("correlates daemon callId + toolCallId, respects live tool status/output, clears activeTools: [], and does not pulse on unspecified historical calls", async () => {
     const fetchMock: typeof fetch = async (input) => {
       const url = String(input);
       if (url.endsWith("/api/threads/thr-daemon/transcript")) {
@@ -226,7 +238,19 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
               streamingThinking: "Checking backoff cap edge cases...",
               streamingText: "Applying the final patch now.",
               activeTools: [
-                { id: "tc-live", name: "run_command", args: { command: "npm test" } },
+                {
+                  callId: "tc-live-done",
+                  name: "read_file",
+                  args: { path: "src/config.ts" },
+                  status: "done",
+                  output: "export const MAX = 15;",
+                },
+                {
+                  callId: "tc-live-run",
+                  name: "run_command",
+                  args: { command: "npm test" },
+                  status: "running",
+                },
               ],
             },
             messages: [
@@ -238,9 +262,14 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
                 content: "Updating the retry worker.",
                 toolCalls: [
                   {
-                    id: "tc-edit-1",
+                    callId: "tc-edit-1",
                     name: "edit_file",
                     arguments: { path: "src/retry.ts" },
+                  },
+                  {
+                    callId: "tc-orphan-hist",
+                    name: "read_file",
+                    arguments: { path: "README.md" },
                   },
                 ],
               },
@@ -278,26 +307,61 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       client,
     );
 
-    // Assistant thinking, assistant text, and correlated tool call + result all appear
-    const thinkingBtn = await screen.findByRole("button", {
-      name: /First I will update the backoff formula/,
-    });
-    expect(thinkingBtn).toBeInTheDocument();
+    const ws = MockWebSocket.instances[0]!;
+    act(() => ws.emitOpen());
+
+    // Assistant thinking, assistant text, and callId <-> toolCallId correlated tool card all appear
+    expect(
+      await screen.findByRole("button", { name: /First I will update the backoff formula/ }),
+    ).toBeInTheDocument();
     expect(screen.getByText("Updating the retry worker.")).toBeInTheDocument();
 
     const editBtn = screen.getByRole("button", { name: /Edited src\/retry\.ts ✓/ });
-    expect(editBtn).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(editBtn);
     expect(container.textContent).toContain("src/retry.ts");
     expect(container.querySelector("[data-shiki-block='true'][data-diff='true']")).not.toBeNull();
 
-    // Live ThreadLiveState: streamingThinking, streamingText, activeTools, and pulse bar
-    expect(screen.getByText("Checking backoff cap edge cases...")).toBeInTheDocument();
-    expect(screen.getByText("Applying the final patch now.")).toBeInTheDocument();
+    // Live slot with status: "done" + output renders as done (not running) and exposes its output
+    const doneLiveBtn = screen.getByRole("button", { name: /Read src\/config\.ts ✓/ });
+    expect(doneLiveBtn.closest("[data-tool-status]")).toHaveAttribute("data-tool-status", "done");
+    fireEvent.click(doneLiveBtn);
+    expect(container.textContent).toContain("export const MAX = 15;");
+
+    // Pulse bar lists ONLY the running tool (run_command), not the done tool (read_file)
     expect(screen.getByRole("status")).toHaveTextContent("Running run_command...");
+
+    // Authoritative live update with activeTools: [] clears stale tool name from pulse
+    act(() => {
+      ws.emitMessage({
+        type: "thread_update",
+        threadId: "thr-daemon",
+        update: {
+          live: { state: "active", activeTools: [], streamingText: "Finishing summary..." },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("Streaming reply...");
+    });
+
+    // Idle update -> pulse disappears even though tc-orphan-hist had no recorded result or status
+    act(() => {
+      ws.emitMessage({
+        type: "thread_update",
+        threadId: "thr-daemon",
+        update: {
+          live: { state: "idle", activeTools: [] },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    });
   });
 
-  it("uses one WS subscription owner in Workspace, handles thread_subscribed before slow HTTP, and never resubscribes on socket open", async () => {
+  it("uses one WS subscription owner in Workspace, preserves ordered history across reconnects, and handles slow HTTP without clobbering WS", async () => {
     let resolveSlowHttp!: (res: Response) => void;
 
     const fetchMock: typeof fetch = async (input) => {
@@ -377,19 +441,16 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
 
     render(<App client={client} />);
 
-    // Open Agents tab and click ACME-12 Builder BEFORE WS socket opens
     fireEvent.click(await screen.findByRole("tab", { name: /Agents/ }));
     fireEvent.click(screen.getByText("ACME-12 Builder"));
 
     const ws = MockWebSocket.instances[0]!;
-    act(() => {
-      ws.emitOpen();
-    });
+    act(() => ws.emitOpen());
 
-    // Exactly ONE subscribe_thread, ZERO spurious unsubscribe_thread on socket open
+    // Single subscribe_thread, zero spurious unsubscribe on socket open
     expect(ws.sent).toEqual([{ type: "subscribe_thread", threadId: "thr-1" }]);
 
-    // Daemon sends thread_subscribed snapshot followed by thread_update BEFORE slow HTTP resolves
+    // Daemon sends thread_subscribed snapshot + thread_update BEFORE slow HTTP resolves
     act(() => {
       ws.emitMessage({
         type: "thread_subscribed",
@@ -401,7 +462,8 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
           model: "claude-sonnet-4",
           live: { state: "running" },
           messages: [
-            { id: "m-1", timestamp: 1765994400000, role: "assistant", content: "Snapshot message 1" },
+            { id: "m-1", timestamp: 1765994400000, role: "assistant", content: "Older message 1" },
+            { id: "m-2", timestamp: 1765994405000, role: "assistant", content: "Snapshot message 2" },
           ],
         },
       });
@@ -410,7 +472,7 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
         threadId: "thr-1",
         update: {
           appendedMessages: [
-            { id: "m-2", timestamp: 1765994410000, role: "assistant", content: "Live WS message 2" },
+            { id: "m-3", timestamp: 1765994410000, role: "assistant", content: "Live WS message 3" },
           ],
           live: { state: "running" },
         },
@@ -418,9 +480,9 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     });
 
     const consoleAside = await screen.findByRole("complementary", { name: "Thread ACME-12 Builder" });
-    expect(await within(consoleAside).findByText("Live WS message 2")).toBeInTheDocument();
+    expect(await within(consoleAside).findByText("Live WS message 3")).toBeInTheDocument();
 
-    // Now the stale HTTP snapshot (taken before m-2) finishes -> MUST NOT clobber m-2!
+    // Slow HTTP snapshot finishes -> does NOT clobber m-3
     await act(async () => {
       resolveSlowHttp(
         new Response(
@@ -431,7 +493,7 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
             model: "claude-sonnet-4",
             live: { state: "running" },
             messages: [
-              { id: "m-1", timestamp: 1765994400000, role: "assistant", content: "Snapshot message 1" },
+              { id: "m-1", timestamp: 1765994400000, role: "assistant", content: "Older message 1" },
             ],
           }),
           { status: 200 },
@@ -439,18 +501,36 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       );
     });
 
-    expect(within(consoleAside).getByText("Live WS message 2")).toBeInTheDocument();
+    expect(within(consoleAside).getByText("Live WS message 3")).toBeInTheDocument();
 
-    // Switch to thr-2 -> clean single unsubscribe thr-1 + subscribe thr-2 on the SAME socket
+    // Reconnect snapshot only includes recent [m-3, m-4] -> older m-1 and m-2 remain preserved in order!
+    act(() => {
+      ws.emitMessage({
+        type: "thread_subscribed",
+        threadId: "thr-1",
+        snapshot: {
+          threadId: "thr-1",
+          targetLabel: "ACME-12 Builder",
+          role: "builder",
+          model: "claude-sonnet-4",
+          live: { state: "running" },
+          messages: [
+            { id: "m-3", timestamp: 1765994410000, role: "assistant", content: "Live WS message 3" },
+            { id: "m-4", timestamp: 1765994420000, role: "assistant", content: "Reconnect message 4" },
+          ],
+        },
+      });
+    });
+
+    expect(await within(consoleAside).findByText("Reconnect message 4")).toBeInTheDocument();
+    const consoleText = consoleAside.textContent ?? "";
+    expect(consoleText.indexOf("Older message 1")).toBeGreaterThan(-1);
+    expect(consoleText.indexOf("Older message 1")).toBeLessThan(consoleText.indexOf("Live WS message 3"));
+    expect(consoleText.indexOf("Live WS message 3")).toBeLessThan(consoleText.indexOf("Reconnect message 4"));
+
+    // Switch to thr-2 and close pane -> clean single unsubscribe/subscribe sequence
     fireEvent.click(screen.getByText("ACME-12 Reviewer"));
     expect(await screen.findByText("Review ready")).toBeInTheDocument();
-    expect(ws.sent).toEqual([
-      { type: "subscribe_thread", threadId: "thr-1" },
-      { type: "unsubscribe_thread", threadId: "thr-1" },
-      { type: "subscribe_thread", threadId: "thr-2" },
-    ]);
-
-    // Close thread pane -> clean single unsubscribe thr-2
     fireEvent.click(screen.getByRole("button", { name: "Close thread pane" }));
     expect(ws.sent).toEqual([
       { type: "subscribe_thread", threadId: "thr-1" },
@@ -510,7 +590,6 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     Object.defineProperty(scrollEl, "clientHeight", { configurable: true, value: 600 });
     Object.defineProperty(scrollEl, "scrollTop", { configurable: true, writable: true, value: 3400 });
 
-    // Live streaming text grows (row count unchanged) -> scrollTop stays pinned to new scrollHeight
     currentScrollHeight = 4400;
     act(() => {
       ws.emitMessage({
@@ -526,14 +605,12 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       expect(scrollEl.scrollTop).toBe(4400);
     });
 
-    // User scrolls up -> pauses auto-follow and shows Jump to latest
     scrollEl.scrollTop = 200;
     fireEvent.scroll(scrollEl);
 
     const jumpButton = screen.getByRole("button", { name: /Jump to latest/ });
     expect(jumpButton).toBeInTheDocument();
 
-    // New message arrives while paused -> unread count child displays (1)
     currentScrollHeight = 4600;
     act(() => {
       ws.emitMessage({
@@ -552,22 +629,19 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       expect(within(jumpButton).getByTestId("unread-count")).toHaveTextContent("(1)");
     });
 
-    // Clicking Jump to latest pins scrollTop to scrollHeight and hides button
     fireEvent.click(jumpButton);
     expect(scrollEl.scrollTop).toBe(4600);
     expect(screen.queryByRole("button", { name: /Jump to latest/ })).not.toBeInTheDocument();
   });
 
-  it("routes by active worker/orchestrator binding and reconciles duplicate optimistic echoes only against new server IDs", async () => {
+  it("exercises steer, message, and tell through the composer with strict binding rules and retires matched optimistic echoes", async () => {
     const sentOps: Array<{ url: string; body: Record<string, unknown> }> = [];
     const fetchMock: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes("/api/op/")) {
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
         sentOps.push({ url, body });
-        return new Response(JSON.stringify({ ok: true, result: { threadId: "thr-worker" } }), {
-          status: 200,
-        });
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
       }
       return new Response(
         JSON.stringify({
@@ -598,37 +672,40 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       orchestratorThreadId: "thr-orch",
     });
 
-    // Binding-based routing (independent of execution status):
-    // 1. Idle worker that owns task.activeThreadId -> steer
+    // Strict binding checks (including replaced orchestrator, detached worker, and no-task thread)
     expect(
       resolveComposerRoute(
         makeThread({ id: "thr-worker", role: "builder", status: "idle", taskKey: "ACME-12" }),
         task,
       ),
     ).toBe("steer");
-    // 2. Running reviewer -> tell (NOT steer!)
-    expect(
-      resolveComposerRoute(
-        makeThread({ id: "thr-rev", role: "reviewer", status: "running", taskKey: "ACME-12" }),
-        task,
-      ),
-    ).toBe("tell");
-    // 3. Orchestrator binding -> message
     expect(
       resolveComposerRoute(
         makeThread({ id: "thr-orch", role: "orchestrator", status: "idle", taskKey: "ACME-12" }),
         task,
       ),
     ).toBe("message");
-    // 4. Lead / delegate -> tell (NOT message!)
     expect(
       resolveComposerRoute(
-        makeThread({ id: "thr-lead", role: "lead", status: "running", taskKey: "ACME-12" }),
+        makeThread({ id: "thr-orch-retired", role: "orchestrator", status: "running", taskKey: "ACME-12" }),
         task,
       ),
     ).toBe("tell");
+    expect(
+      resolveComposerRoute(
+        makeThread({ id: "thr-worker-detached", role: "builder", status: "running", taskKey: "ACME-12" }),
+        task,
+      ),
+    ).toBe("tell");
+    expect(
+      resolveComposerRoute(
+        makeThread({ id: "thr-worker", role: "builder", status: "running", taskKey: "ACME-12" }),
+        null,
+      ),
+    ).toBe("tell");
 
-    renderWithProviders(
+    // 1) Active worker binding -> POST /api/op/steer + optimistic echo retirement
+    const { rerender, queryClient } = renderWithProviders(
       <ThreadConsole
         thread={makeThread({ id: "thr-worker", status: "idle" })}
         task={task}
@@ -638,42 +715,27 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       client,
     );
 
-    const ws = MockWebSocket.instances[0]!;
-    act(() => ws.emitOpen());
+    const ws1 = MockWebSocket.instances[0]!;
+    act(() => ws1.emitOpen());
 
     await screen.findByText("ping");
     expect(screen.getByTestId("composer-route-badge")).toHaveTextContent("steer");
 
     const textarea = screen.getByLabelText("Send message to thread");
-
-    // Send "ping" again (same text as historical hist-1) -> echo MUST NOT vanish against hist-1
     fireEvent.change(textarea, { target: { value: "ping" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
 
-    await waitFor(() => {
-      expect(sentOps).toHaveLength(1);
-    });
+    await waitFor(() => expect(sentOps).toHaveLength(1));
     expect(sentOps[0]).toEqual({
       url: "http://127.0.0.1:4310/api/op/steer",
       body: { key: "ACME-12", thread: "thr-worker", text: "ping" },
     });
+    expect(await screen.findByText("Delivered")).toBeInTheDocument();
+    expect(screen.getAllByText("ping")).toHaveLength(2);
 
-    // Both historical "ping" and newly delivered optimistic "ping" are present
-    await waitFor(() => {
-      expect(screen.getAllByText("ping")).toHaveLength(2);
-    });
-    expect(screen.getByText("Delivered")).toBeInTheDocument();
-
-    // Send a second identical "ping" -> now 3 total (1 historical + 2 optimistic)
-    fireEvent.change(textarea, { target: { value: "ping" } });
-    fireEvent.keyDown(textarea, { key: "Enter" });
-    await waitFor(() => {
-      expect(screen.getAllByText("ping")).toHaveLength(3);
-    });
-
-    // One new server user message arrives -> reconciles ONLY ONE echo (still 3 total, 1 Delivered remaining)
+    // Server acknowledges with srv-new-1 -> echo is permanently retired
     act(() => {
-      ws.emitMessage({
+      ws1.emitMessage({
         type: "thread_update",
         threadId: "thr-worker",
         update: {
@@ -685,14 +747,81 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     });
 
     await waitFor(() => {
-      expect(screen.getAllByText("Delivered")).toHaveLength(1);
+      expect(screen.queryByText("Delivered")).not.toBeInTheDocument();
     });
-    expect(screen.getAllByText("ping")).toHaveLength(3);
+
+    // Even if cache later drops srv-new-1, the retired echo NEVER reappears
+    act(() => {
+      queryClient.setQueryData(
+        ["factory", "live", "thread", "thr-worker"],
+        {
+          source: "live",
+          threadId: "thr-worker",
+          title: "ACME-12 Builder",
+          role: "builder",
+          model: "claude-sonnet-4",
+          status: "idle",
+          live: false,
+          entries: [{ id: "m-later", timestamp: "2026-12-17T18:30:00.000Z", kind: "assistant", author: "Agent", content: "Later message" }],
+        },
+      );
+    });
+    expect(await screen.findByText("Later message")).toBeInTheDocument();
+    expect(screen.queryByText("ping")).not.toBeInTheDocument();
+
+    // 2) Active orchestrator binding -> POST /api/op/message through composer
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <FactoryClientProvider client={client}>
+          <ThemeProvider>
+            <ThreadConsole
+              thread={makeThread({ id: "thr-orch", role: "orchestrator", status: "idle", taskKey: "ACME-12" })}
+              task={task}
+              source="live"
+              onOpenTask={() => undefined}
+            />
+          </ThemeProvider>
+        </FactoryClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("composer-route-badge")).toHaveTextContent("message");
+    fireEvent.change(textarea, { target: { value: "Prioritize tests" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(sentOps).toHaveLength(2));
+    expect(sentOps[1]).toEqual({
+      url: "http://127.0.0.1:4310/api/op/message",
+      body: { key: "ACME-12", thread: "thr-orch", text: "Prioritize tests" },
+    });
+
+    // 3) Retired orchestrator (not current binding) -> POST /api/op/tell through composer
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <FactoryClientProvider client={client}>
+          <ThemeProvider>
+            <ThreadConsole
+              thread={makeThread({ id: "thr-orch-old", role: "orchestrator", status: "idle", taskKey: "ACME-12" })}
+              task={task}
+              source="live"
+              onOpenTask={() => undefined}
+            />
+          </ThemeProvider>
+        </FactoryClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("composer-route-badge")).toHaveTextContent("tell");
+    fireEvent.change(textarea, { target: { value: "Archive note" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(sentOps).toHaveLength(3));
+    expect(sentOps[2]).toEqual({
+      url: "http://127.0.0.1:4310/api/op/tell",
+      body: { thread: "thr-orch-old", text: "Archive note" },
+    });
   });
 
-  it("validates swap-thread single target through daemon client, scopes card notes, disables busy cards, and preserves dialog/note on failure", async () => {
-    let failNextDecide = true;
-    let resolvePendingDecide: ((res: Response) => void) | null = null;
+  it("sends single-target swap-thread with role/project disambiguation and tracks concurrent pending card decisions independently", async () => {
+    const pendingDecides: Record<string, (res: Response) => void> = {};
     const swapBodies: Array<Record<string, unknown>> = [];
 
     const fetchMock: typeof fetch = async (input, init) => {
@@ -785,13 +914,9 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       }
 
       if (url.endsWith("/api/op/decide")) {
-        if (failNextDecide) {
-          return new Promise<Response>((resolve) => {
-            resolvePendingDecide = resolve;
-          });
-        }
-        return new Response(JSON.stringify({ ok: true, result: { cardId: body.card } }), {
-          status: 200,
+        const cardId = String(body.card ?? "");
+        return new Promise<Response>((resolve) => {
+          pendingDecides[cardId] = resolve;
         });
       }
 
@@ -811,62 +936,70 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     fireEvent.click(await screen.findByText("Card One"));
     await screen.findByRole("complementary", { name: "Thread ACME-12 Builder" });
 
-    // 1. Model swap sends ONLY `thread` (never both `task` and `thread`)
+    // 1. Model swap sends ONLY `thread` (never `task`) plus `role` and `project` for disambiguation
     fireEvent.keyDown(window, { key: "s" });
     const swapDialog = await screen.findByRole("dialog", { name: "Swap thread model" });
     fireEvent.click(within(swapDialog).getByRole("button", { name: "Gemini 2.5 Pro" }));
     fireEvent.click(within(swapDialog).getByRole("button", { name: "Swap model" }));
 
-    await waitFor(() => {
-      expect(swapBodies).toHaveLength(1);
-    });
+    await waitFor(() => expect(swapBodies).toHaveLength(1));
     expect(swapBodies[0]).toEqual({
       thread: "thr-1",
+      project: "proj-acme",
+      role: "builder",
       provider: "google",
       model: "gemini-2.5-pro",
       reason: "Operator requested model swap",
     });
     expect(swapBodies[0]).not.toHaveProperty("task");
 
-    // 2. Open inline card dialog with 2 cards: notes are scoped per card
+    // 2. Concurrent card decisions: starting Card 2 does NOT re-enable Card 1!
     fireEvent.keyDown(window, { key: "c" });
     const cardDialog = await screen.findByRole("dialog", { name: "Answer open card" });
     const note1 = within(cardDialog).getByLabelText("Decision note for Card One");
     const note2 = within(cardDialog).getByLabelText("Decision note for Card Two");
 
     fireEvent.change(note1, { target: { value: "Note only for card 1" } });
-    expect(note1).toHaveValue("Note only for card 1");
     expect(note2).toHaveValue("");
 
-    // Click Approve One -> Card One options disable while pending, Card Two stays enabled
     const btn1 = within(cardDialog).getByRole("button", { name: "Approve One" });
     const btn2 = within(cardDialog).getByRole("button", { name: "Approve Two" });
     fireEvent.click(btn1);
     expect(btn1).toBeDisabled();
     expect(btn2).not.toBeDisabled();
 
+    // Start Card 2 while Card 1 is still pending -> BOTH remain disabled
+    fireEvent.click(btn2);
+    expect(btn1).toBeDisabled();
+    expect(btn2).toBeDisabled();
+
     await waitFor(() => {
-      expect(resolvePendingDecide).not.toBeNull();
+      expect(pendingDecides["card-1"]).toBeDefined();
+      expect(pendingDecides["card-2"]).toBeDefined();
     });
 
-    // Daemon refuses Card One -> dialog stays OPEN and Card One's note is PRESERVED!
+    // Reject Card 1 -> Card 1 re-enables with note preserved, while Card 2 stays disabled!
     await act(async () => {
-      resolvePendingDecide?.(
-        new Response(JSON.stringify({ ok: false, error: "Card already locked" }), { status: 409 }),
+      pendingDecides["card-1"]?.(
+        new Response(JSON.stringify({ ok: false, error: "Card locked" }), { status: 409 }),
       );
     });
 
     await waitFor(() => {
       expect(btn1).not.toBeDisabled();
     });
+    expect(btn2).toBeDisabled();
     expect(screen.getByRole("dialog", { name: "Answer open card" })).toBeInTheDocument();
     expect(note1).toHaveValue("Note only for card 1");
 
-    // Retry when daemon accepts -> note clears on success
-    failNextDecide = false;
-    fireEvent.click(btn1);
+    // Resolve Card 2 -> Card 2 re-enables
+    await act(async () => {
+      pendingDecides["card-2"]?.(
+        new Response(JSON.stringify({ ok: true, result: { cardId: "card-2" } }), { status: 200 }),
+      );
+    });
     await waitFor(() => {
-      expect(note1).toHaveValue("");
+      expect(btn2).not.toBeDisabled();
     });
   });
 

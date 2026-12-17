@@ -218,6 +218,10 @@ export interface LiveToolCall {
   name: string;
   args?: Record<string, unknown> | string;
   summary?: string;
+  status?: "running" | "done" | "error" | "waiting";
+  output?: string;
+  stderr?: string;
+  diff?: string;
   startedAt?: string;
 }
 
@@ -243,7 +247,7 @@ export interface TranscriptEntry {
   diff?: string;
   durationMs?: number;
   exitCode?: number;
-  status?: "running" | "done" | "error";
+  status?: "running" | "done" | "error" | "waiting";
   streaming?: boolean;
   tokenCount?: number;
   optimistic?: boolean;
@@ -329,6 +333,7 @@ export interface SteerOrMessagePayload {
 export interface SwapThreadPayload {
   taskKey?: string;
   threadId?: string;
+  project?: string;
   provider: string;
   model: string;
   reason: string;

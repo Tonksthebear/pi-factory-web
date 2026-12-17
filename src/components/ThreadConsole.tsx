@@ -45,7 +45,8 @@ import {
 } from "../api";
 import { formatDurationMs, formatShortTime, formatTokens } from "../lib/format";
 import { cn } from "../lib/utils";
-import { CodeBlock, RichTranscriptText } from "./CodeBlock";
+import { CodeBlock } from "./CodeBlock";
+import { RichTranscriptText } from "./RichTranscriptText";
 import { threadStatusVariant } from "./statusHelpers";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
@@ -54,32 +55,23 @@ import { ModalDialog } from "./ui/Dialog";
 export type ComposerRoute = "steer" | "message" | "tell";
 
 /**
- * Routes messages by thread binding rather than execution state:
- * - Current task orchestrator binding -> `message`
- * - Current task worker binding -> `steer`
- * - All other threads (reviewers, delegates, detached/historical threads) -> `tell`
+ * Routes messages strictly by the selected thread's active task binding:
+ * - Current task orchestrator binding (`task.orchestratorThreadId === thread.id`) -> `message`
+ * - Current task worker binding (`task.activeThreadId === thread.id`) -> `steer`
+ * - All other threads (retired orchestrators, detached workers, reviewers, delegates,
+ *   or threads with no loaded task binding) -> `tell`
  */
 export function resolveComposerRoute(
   thread: Pick<ThreadSummary, "id" | "role" | "taskKey">,
   task?: Pick<TaskSummary, "activeThreadId" | "orchestratorThreadId"> | null,
 ): ComposerRoute {
-  const role = thread.role.trim().toLowerCase();
-  if (!thread.taskKey) {
+  if (!thread.taskKey || !task) {
     return "tell";
   }
-  if (
-    role === "orchestrator" ||
-    (task?.orchestratorThreadId !== undefined && task.orchestratorThreadId === thread.id)
-  ) {
+  if (task.orchestratorThreadId && task.orchestratorThreadId === thread.id) {
     return "message";
   }
-  if (role === "reviewer" || role === "delegate") {
-    return "tell";
-  }
-  if (task) {
-    return task.activeThreadId === thread.id ? "steer" : "tell";
-  }
-  if (role === "builder" || role === "worker") {
+  if (task.activeThreadId && task.activeThreadId === thread.id) {
     return "steer";
   }
   return "tell";
@@ -152,6 +144,17 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+const SUPPORTED_SWAP_ROLES = new Set([
+  "builder",
+  "worker",
+  "reviewer",
+  "orchestrator",
+  "delegate",
+  "planner",
+  "verifier",
+  "shaper",
+]);
+
 const MODEL_PRESETS = [
   { provider: "anthropic", model: "claude-sonnet-4", label: "Claude Sonnet 4" },
   { provider: "anthropic", model: "claude-opus-4", label: "Claude Opus 4" },
@@ -169,6 +172,7 @@ export interface ThreadConsoleProps {
   task?: TaskSummary | null;
   openCards?: CardItem[];
   busyCardId?: string | null;
+  busyCardIds?: Readonly<Record<string, boolean>>;
   source?: DataSource;
   showBackButton?: boolean;
   zoomed?: boolean;
@@ -201,6 +205,7 @@ function ToolEntryCard({ entry }: { entry: TranscriptEntry }) {
     <Collapsible.Root
       open={open}
       onOpenChange={setOpen}
+      data-tool-status={entry.status ?? "unspecified"}
       className="rounded-xl border border-[var(--border)] bg-[var(--bg)] overflow-hidden"
     >
       <Collapsible.Trigger
@@ -370,6 +375,7 @@ export function ThreadConsole({
   task = null,
   openCards = [],
   busyCardId = null,
+  busyCardIds,
   source,
   showBackButton = false,
   zoomed: controlledZoomed,
@@ -409,7 +415,7 @@ export function ThreadConsole({
   const [unreadCount, setUnreadCount] = useState(0);
   const [cardDialogOpen, setCardDialogOpen] = useState(false);
   const [cardNotesById, setCardNotesById] = useState<Record<string, string>>({});
-  const [localBusyCardId, setLocalBusyCardId] = useState<string | null>(null);
+  const [localBusyCardIds, setLocalBusyCardIds] = useState<Record<string, boolean>>({});
   const [swapDialogOpen, setSwapDialogOpen] = useState(false);
   const [swapProvider, setSwapProvider] = useState("anthropic");
   const [swapModel, setSwapModel] = useState("claude-sonnet-4");
@@ -421,13 +427,48 @@ export function ThreadConsole({
   const autoFollowRef = useRef(autoFollow);
   autoFollowRef.current = autoFollow;
   const programmaticScrollRef = useRef(false);
+  const retiredServerIdsByThreadRef = useRef<Record<string, Set<string>>>({});
 
   const draftKey = thread ? `${source ?? "live"}:${thread.id}` : "";
   const draft = draftKey ? (draftsByThread[draftKey] ?? "") : "";
   const sending = draftKey ? Boolean(pendingThreads[draftKey]) : false;
   const sentHistory = draftKey ? (historyByThread[draftKey] ?? []) : [];
   const optimisticEchoes = draftKey ? (optimisticByThread[draftKey] ?? []) : [];
-  const effectiveBusyCardId = busyCardId ?? localBusyCardId;
+
+  // Permanently retire delivered optimistic echoes once a matching new server user message arrives
+  useEffect(() => {
+    if (!draftKey || !transcript?.entries.length) return;
+    const currentEchoes = optimisticByThread[draftKey];
+    if (!currentEchoes || currentEchoes.length === 0) return;
+
+    const retiredSet =
+      retiredServerIdsByThreadRef.current[draftKey] ??
+      (retiredServerIdsByThreadRef.current[draftKey] = new Set<string>());
+
+    let changed = false;
+    const remaining: OptimisticEcho[] = [];
+    for (const echo of currentEchoes) {
+      if (echo.entry.deliveryStatus === "delivered") {
+        const match = transcript.entries.find(
+          (srv) =>
+            srv.kind === "user" &&
+            !echo.baselineIds.has(srv.id) &&
+            !retiredSet.has(srv.id) &&
+            srv.content.trim() === echo.entry.content.trim(),
+        );
+        if (match) {
+          retiredSet.add(match.id);
+          changed = true;
+          continue;
+        }
+      }
+      remaining.push(echo);
+    }
+
+    if (changed) {
+      setOptimisticByThread((prev) => ({ ...prev, [draftKey]: remaining }));
+    }
+  }, [draftKey, transcript?.entries, optimisticByThread]);
 
   const threadOpenCards = useMemo(() => {
     if (!thread) return [];
@@ -440,35 +481,38 @@ export function ThreadConsole({
 
   const mergedEntries = useMemo(() => {
     const serverEntries = transcript?.entries ?? [];
-    const consumedServerIds = new Set<string>();
-    const remainingOptimistic: TranscriptEntry[] = [];
+    const liveState = transcript?.liveState;
+    const liveToolByCallId = new Map(
+      (liveState?.activeTools ?? [])
+        .filter((t) => Boolean(t.id))
+        .map((t) => [t.id!, t]),
+    );
+    const overlaidCallIds = new Set<string>();
+
+    // Overlay live slot status/output onto matching tool entries by toolCallId (callId)
+    const base: TranscriptEntry[] = serverEntries.map((entry) => {
+      if (entry.kind === "tool" && entry.toolCallId && liveToolByCallId.has(entry.toolCallId)) {
+        const slot = liveToolByCallId.get(entry.toolCallId)!;
+        overlaidCallIds.add(entry.toolCallId);
+        const slotStatus = slot.status ?? entry.status ?? "running";
+        return {
+          ...entry,
+          status: slotStatus,
+          output: slot.output ?? entry.output,
+          stderr: slot.stderr ?? entry.stderr,
+          diff: slot.diff ?? entry.diff,
+          summary: slot.summary ?? entry.summary,
+          streaming: slotStatus === "running",
+        };
+      }
+      return entry;
+    });
 
     for (const echo of optimisticEchoes) {
-      if (echo.entry.deliveryStatus === "delivered") {
-        const match = serverEntries.find(
-          (srv) =>
-            srv.kind === "user" &&
-            !echo.baselineIds.has(srv.id) &&
-            !consumedServerIds.has(srv.id) &&
-            srv.content.trim() === echo.entry.content.trim(),
-        );
-        if (match) {
-          consumedServerIds.add(match.id);
-          continue;
-        }
-      }
-      remainingOptimistic.push(echo.entry);
+      base.push(echo.entry);
     }
 
-    const base: TranscriptEntry[] = [...serverEntries, ...remainingOptimistic];
-
-    const liveState = transcript?.liveState;
     if (liveState) {
-      const existingRunningCallIds = new Set(
-        serverEntries
-          .filter((e) => e.kind === "tool" && e.status === "running" && e.toolCallId)
-          .map((e) => e.toolCallId!),
-      );
       const nowIso = new Date().toISOString();
 
       if (liveState.streamingThinking) {
@@ -485,7 +529,8 @@ export function ThreadConsole({
 
       if (liveState.activeTools) {
         for (const [idx, tool] of liveState.activeTools.entries()) {
-          if (tool.id && existingRunningCallIds.has(tool.id)) continue;
+          if (tool.id && overlaidCallIds.has(tool.id)) continue;
+          const slotStatus = tool.status ?? "running";
           base.push({
             id: `__live_tool_${tool.id ?? idx}`,
             timestamp: tool.startedAt ?? nowIso,
@@ -495,9 +540,12 @@ export function ThreadConsole({
             toolName: tool.name,
             args: tool.args,
             summary: tool.summary,
+            output: tool.output,
+            stderr: tool.stderr,
+            diff: tool.diff,
             content: "",
-            status: "running",
-            streaming: true,
+            status: slotStatus,
+            streaming: slotStatus === "running",
           });
         }
       }
@@ -621,24 +669,35 @@ export function ThreadConsole({
   const runningToolNames = useMemo(() => {
     const names: string[] = [];
     const seen = new Set<string>();
-    for (const tool of transcript?.liveState?.activeTools ?? []) {
-      if (!seen.has(tool.name)) {
-        seen.add(tool.name);
-        names.push(tool.name);
+    const liveTools = transcript?.liveState?.activeTools;
+    if (liveTools !== undefined) {
+      for (const tool of liveTools) {
+        if ((!tool.status || tool.status === "running") && !seen.has(tool.name)) {
+          seen.add(tool.name);
+          names.push(tool.name);
+        }
       }
+      return names;
     }
     if (transcript?.activeTool && !seen.has(transcript.activeTool)) {
       seen.add(transcript.activeTool);
       names.push(transcript.activeTool);
     }
-    for (const entry of mergedEntries) {
-      if (entry.kind === "tool" && entry.status === "running" && entry.toolName && !seen.has(entry.toolName)) {
-        seen.add(entry.toolName);
-        names.push(entry.toolName);
+    if (transcript?.live !== false) {
+      for (const entry of transcript?.entries ?? []) {
+        if (
+          entry.kind === "tool" &&
+          entry.status === "running" &&
+          entry.toolName &&
+          !seen.has(entry.toolName)
+        ) {
+          seen.add(entry.toolName);
+          names.push(entry.toolName);
+        }
       }
     }
     return names;
-  }, [transcript?.liveState?.activeTools, transcript?.activeTool, mergedEntries]);
+  }, [transcript?.liveState?.activeTools, transcript?.activeTool, transcript?.live, transcript?.entries]);
 
   const isLiveStreaming = Boolean(
     thread &&
@@ -646,8 +705,7 @@ export function ThreadConsole({
         transcript?.live ||
         runningToolNames.length > 0 ||
         Boolean(transcript?.liveState?.streamingText) ||
-        Boolean(transcript?.liveState?.streamingThinking) ||
-        mergedEntries.some((entry) => entry.streaming)),
+        Boolean(transcript?.liveState?.streamingThinking)),
   );
 
   const composerRoute: ComposerRoute = thread ? resolveComposerRoute(thread, task) : "tell";
@@ -828,12 +886,16 @@ export function ThreadConsole({
   const handleConfirmSwap = async (e: FormEvent) => {
     e.preventDefault();
     if (!thread || !swapModel.trim()) return;
-    // Target exclusively by threadId so the daemon never receives conflicting task + thread targets.
+    // Target exclusively by threadId (never both task + thread), while retaining
+    // supported role and project for daemon multi-role disambiguation.
+    const normalizedRole = thread.role.trim().toLowerCase();
     const payload: SwapThreadPayload = {
       threadId: thread.id,
       provider: swapProvider.trim() || "anthropic",
       model: swapModel.trim(),
       reason: swapReason.trim() || "Operator model swap",
+      ...(SUPPORTED_SWAP_ROLES.has(normalizedRole) ? { role: normalizedRole } : {}),
+      ...(thread.projectId ? { project: thread.projectId } : {}),
     };
     try {
       if (onSwapModel) {
@@ -853,8 +915,11 @@ export function ThreadConsole({
   };
 
   const handleAnswerInlineCard = async (card: CardItem, optionId: string) => {
+    if (localBusyCardIds[card.id] || busyCardId === card.id || busyCardIds?.[card.id]) {
+      return;
+    }
     const note = (cardNotesById[card.id] ?? "").trim() || undefined;
-    setLocalBusyCardId(card.id);
+    setLocalBusyCardIds((prev) => ({ ...prev, [card.id]: true }));
     try {
       if (onDecideCard) {
         const result = await onDecideCard(card, optionId, note);
@@ -881,7 +946,12 @@ export function ThreadConsole({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to answer card");
     } finally {
-      setLocalBusyCardId((prev) => (prev === card.id ? null : prev));
+      setLocalBusyCardIds((prev) => {
+        if (!prev[card.id]) return prev;
+        const next = { ...prev };
+        delete next[card.id];
+        return next;
+      });
     }
   };
 
@@ -1154,7 +1224,9 @@ export function ThreadConsole({
         ) : (
           <div className="space-y-4">
             {threadOpenCards.map((card) => {
-              const isCardBusy = effectiveBusyCardId === card.id;
+              const isCardBusy = Boolean(
+                localBusyCardIds[card.id] || busyCardId === card.id || busyCardIds?.[card.id],
+              );
               return (
                 <div
                   key={card.id}
