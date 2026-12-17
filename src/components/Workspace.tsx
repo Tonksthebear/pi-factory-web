@@ -281,28 +281,24 @@ export function Workspace() {
           setPendingCardNav(null);
           return;
         }
-        // Provisional selection until the card arrives on the next bootstrap refresh.
-        setConsoleZoomed(false);
-        if (target.taskKey) {
-          setSelectedProjectId(null);
-          setSelectedTaskKey(target.taskKey);
-          if (!isDesktop) {
-            setMobileTab("work");
-          }
-        }
-        setHighlightedCardId(target.cardId);
-        setHighlightRequestKey((prev) => prev + 1);
-        setPendingCardNav({ cardId: target.cardId, taskKey: target.taskKey });
-        return;
       }
 
       setConsoleZoomed(false);
-      setSelectedProjectId(null);
-      setSelectedTaskKey(target.taskKey!);
-      if (!isDesktop) {
-        setMobileTab("work");
+      if (target.taskKey) {
+        setSelectedProjectId(null);
+        setSelectedTaskKey(target.taskKey);
+        if (!isDesktop) {
+          setMobileTab("work");
+        }
       }
-      setPendingCardNav(null);
+
+      if (target.cardId) {
+        setHighlightedCardId(target.cardId);
+        setHighlightRequestKey((prev) => prev + 1);
+        setPendingCardNav({ cardId: target.cardId, taskKey: target.taskKey });
+      } else {
+        setPendingCardNav(null);
+      }
     },
     [allCards, applyCardNavigation, isDesktop],
   );

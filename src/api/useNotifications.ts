@@ -11,48 +11,94 @@ import {
   type FactoryNavigateMessage,
   type NotificationStatus,
 } from "./push";
-import type { CardItem, WsEventFrame } from "./types";
+import { isPersonHeldCard, type CardItem, type WsEventFrame } from "./types";
+
+const STOP_CARD_OPENED_RE = /^stop\s+card\s+([^\s:]+)\s+opened\b/i;
+const ASKED_HOLDER_RE = /^asked\s*\(([^)]+)\)\s*:\s*(.+)$/i;
+
+function parseDaemonCardText(rawText: string): {
+  extractedCardId?: string;
+  extractedHolder?: string;
+  extractedQuestion?: string;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) return {};
+
+  const stopMatch = trimmed.match(STOP_CARD_OPENED_RE);
+  if (stopMatch?.[1]) {
+    return { extractedCardId: stopMatch[1].trim() };
+  }
+
+  const askedMatch = trimmed.match(ASKED_HOLDER_RE);
+  if (askedMatch?.[1] && askedMatch[2]) {
+    return {
+      extractedHolder: askedMatch[1].trim(),
+      extractedQuestion: askedMatch[2].trim(),
+    };
+  }
+
+  return {};
+}
 
 /**
  * Resolves a WebSocket card event against ALL open cards (human and agent alike)
- * before any holder check. Returns null when no card matches or when multiple
- * cards are equally plausible so an agent card can never be misattributed to an
- * existing human-held card.
+ * before any holder check. Supports live daemon formats:
+ * - "Stop card <ID> opened ..."
+ * - "Asked (<holder>): <question>"
+ * Returns null when an ID is not found, when non-empty text does not match any
+ * card, or when multiple cards match ambiguously.
  */
 export function matchCardFromList(
   cards: CardItem[],
   event: WsEventFrame["event"],
 ): CardItem | null {
-  if (event.cardId) {
-    return cards.find((card) => card.id === event.cardId) ?? null;
+  const rawHint = (event.body ?? event.summary ?? "").trim();
+  const parsed = parseDaemonCardText(rawHint);
+
+  const explicitId = event.cardId?.trim() || parsed.extractedCardId;
+  if (explicitId) {
+    return cards.find((card) => card.id === explicitId) ?? null;
   }
 
-  const scoped = event.taskKey
+  let scoped = event.taskKey
     ? cards.filter((card) => card.taskKey === event.taskKey)
     : cards;
   if (scoped.length === 0) {
     return null;
   }
 
-  const hint = (event.body ?? event.summary ?? "").trim().toLowerCase();
-  if (hint) {
+  const holderHint = event.holder?.trim() || parsed.extractedHolder;
+  if (holderHint) {
+    const holderIsPerson = isPersonHeldCard({ holder: holderHint });
+    const normalizedHolder = holderHint.toLowerCase();
+    const holderMatches = scoped.filter((card) => {
+      const cardHolder = card.holder.trim().toLowerCase();
+      return (
+        cardHolder === normalizedHolder ||
+        (holderIsPerson && isPersonHeldCard(card))
+      );
+    });
+    if (holderMatches.length === 0) {
+      return null;
+    }
+    scoped = holderMatches;
+  }
+
+  const compareText = (parsed.extractedQuestion ?? rawHint).trim().toLowerCase();
+  if (compareText) {
     const matches = scoped.filter((card) => {
       const title = card.title.trim().toLowerCase();
       const question = card.question.trim().toLowerCase();
       const summary = card.summary.trim().toLowerCase();
       return (
-        title === hint ||
-        question === hint ||
-        summary === hint ||
-        (title.length > 0 && hint.includes(title))
+        question === compareText ||
+        title === compareText ||
+        summary === compareText ||
+        (question.length > 0 && compareText.includes(question)) ||
+        (title.length > 0 && compareText.includes(title))
       );
     });
-    if (matches.length === 1) {
-      return matches[0]!;
-    }
-    if (matches.length > 1) {
-      return null;
-    }
+    return matches.length === 1 ? matches[0]! : null;
   }
 
   return scoped.length === 1 ? scoped[0]! : null;
@@ -193,7 +239,10 @@ export function useNotifications({
 
   const notifyWsEvent = useCallback(
     (frame: WsEventFrame) => {
-      void maybeNotifyWsEvent(frame, statusRef.current, { resolveCard }).catch(() => undefined);
+      void maybeNotifyWsEvent(frame, statusRef.current, {
+        resolveCard,
+        getStatus: () => statusRef.current,
+      }).catch(() => undefined);
     },
     [resolveCard],
   );

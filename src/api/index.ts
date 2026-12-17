@@ -48,6 +48,7 @@ export {
 } from "./hooks";
 export {
   arrayBufferToBase64Url,
+  BROWSER_CLEANUP_NEEDED_KEY,
   buildNotificationUrl,
   buildWsNotificationPayload,
   CONFIRMED_PUSH_ENDPOINT_KEY,
@@ -63,7 +64,7 @@ export {
   LOCAL_NOTIFICATIONS_STORAGE_KEY,
   maybeNotifyWsEvent,
   parseNotificationNavigation,
-  PENDING_UNSUBSCRIBE_ENDPOINT_KEY,
+  PENDING_UNSUBSCRIBE_ENDPOINTS_KEY,
   registerServiceWorker,
   sendServerTestPush,
   sendTestNotification,

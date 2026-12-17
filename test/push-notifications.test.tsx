@@ -519,6 +519,88 @@ describe("VAPID PushManager and localhost WS notification client", () => {
     expect((await getNotificationStatus()).mode).toBe("local");
   });
 
+  it("retains unresolved endpoint A across endpoint B enable and deletes both A and B on disable", async () => {
+    mockNotificationApi("granted", "granted");
+    Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
+
+    let activeSub: PushSubscription | null = null;
+    let nextEndpoint = "https://push.example.test/sub/A";
+    const createSub = (endpoint: string) =>
+      ({
+        endpoint,
+        toJSON: () => ({ endpoint, keys: { p256dh: "k1", auth: "k2" } }),
+        unsubscribe: vi.fn(async () => {
+          if (activeSub?.endpoint === endpoint) activeSub = null;
+          return true;
+        }),
+      }) as unknown as PushSubscription;
+
+    mockServiceWorker({
+      pushManager: {
+        getSubscription: vi.fn(async () => activeSub),
+        subscribe: vi.fn(async () => {
+          activeSub = createSub(nextEndpoint);
+          return activeSub;
+        }),
+      } as unknown as PushManager,
+      showNotification: vi.fn(async () => undefined),
+    });
+
+    let failEndpointA = true;
+    const deletedEndpoints: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/push/vapid-key") {
+        return new Response(JSON.stringify({ publicKey: "BPv_EA" }), { status: 200 });
+      }
+      if (url === "/api/push/subscribe" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint?: string };
+        if (body.endpoint === "https://push.example.test/sub/A") {
+          return new Response(JSON.stringify({ error: "timeout" }), { status: 504 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === "/api/push/subscribe" && method === "DELETE") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { endpoint: string };
+        if (body.endpoint === "https://push.example.test/sub/A" && failEndpointA) {
+          return new Response(JSON.stringify({ error: "still busy" }), { status: 503 });
+        }
+        deletedEndpoints.push(body.endpoint);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // 1. Endpoint A fails POST and fails cleanup DELETE -> A is retained
+    await expect(
+      enableNotifications({
+        fetchImpl,
+        location: { protocol: "https:", hostname: "factory.example" },
+      }),
+    ).rejects.toThrow(/timeout/);
+
+    // 2. Endpoint B enables while A's DELETE is still failing -> B becomes active, A stays queued
+    nextEndpoint = "https://push.example.test/sub/B";
+    const enabledB = await enableNotifications({
+      fetchImpl,
+      location: { protocol: "https:", hostname: "factory.example" },
+    });
+    expect(enabledB.mode).toBe("web-push");
+    expect(enabledB.endpoint).toBe("https://push.example.test/sub/B");
+
+    // 3. Disable deletes BOTH B and previously unresolved A
+    failEndpointA = false;
+    const disabled = await disableNotifications({ fetchImpl });
+    expect(disabled.mode).toBe("off");
+    expect(deletedEndpoints).toEqual(
+      expect.arrayContaining([
+        "https://push.example.test/sub/A",
+        "https://push.example.test/sub/B",
+      ]),
+    );
+  });
+
   it("reports getSubscription lookup failure during disable and uses confirmed endpoint for server cleanup", async () => {
     mockNotificationApi("granted", "granted");
     Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
@@ -695,9 +777,33 @@ describe("VAPID PushManager and localhost WS notification client", () => {
 
     expect(delivered).toBe(false);
     expect(showNotification).not.toHaveBeenCalled();
+
+    // User disables notifications while resolveCard is awaiting -> suppressed even when tab stays hidden
+    let liveStatus = status;
+    const deliveredAfterDisable = await maybeNotifyWsEvent(rawFrame, status, {
+      getVisibilityState: () => "hidden",
+      getStatus: () => liveStatus,
+      resolveCard: async () => {
+        liveStatus = { ...status, mode: "off" };
+        return {
+          id: "card-retry-cap",
+          taskKey: "ACME-12",
+          projectId: "proj-acme",
+          title: "Choose webhook retry retention window",
+          summary: "Select retry window",
+          question: "How long?",
+          kind: "decision",
+          holder: "person",
+          options: [],
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+      },
+    });
+    expect(deliveredAfterDisable).toBe(false);
+    expect(showNotification).not.toHaveBeenCalled();
   });
 
-  it("matches against all cards before checking holder and suppresses agent-held or ambiguous events in production useNotifications", async () => {
+  it("parses live daemon card event formats ('Stop card <ID> opened' and 'Asked (<holder>): <question>') and suppresses agent or unrelated matches", async () => {
     mockNotificationApi("granted", "granted");
     const showNotification = vi.fn(async () => undefined);
     mockServiceWorker({ showNotification });
@@ -705,32 +811,57 @@ describe("VAPID PushManager and localhost WS notification client", () => {
     // Demo store has BOTH human-held card-retry-cap AND agent-held card-agent-held on ACME-12
     const client = new FactoryClient({ demo: true });
     const detail = await client.getTaskDetail("ACME-12");
+    const singleHumanCard = detail.openCards.filter((c) => c.id === "card-retry-cap");
 
-    // 1. Agent card event uniquely matches agent card (NOT the existing human card)
+    // 1. "Stop card <ID> opened ..." extracts exact card ID even with multiple open cards
+    expect(
+      matchCardFromList(detail.openCards, {
+        id: "ev-stop-1",
+        kind: "card",
+        taskKey: "ACME-12",
+        summary: "Stop card card-retry-cap opened for ACME-12",
+        body: "Stop card card-retry-cap opened for ACME-12",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      })?.id,
+    ).toBe("card-retry-cap");
+
+    // 2. "Stop card <UNKNOWN> opened ..." returns null even when 1 unrelated card is open
+    expect(
+      matchCardFromList(singleHumanCard, {
+        id: "ev-stop-unknown",
+        kind: "card",
+        taskKey: "ACME-12",
+        summary: "Stop card card-does-not-exist opened for ACME-12",
+        body: "Stop card card-does-not-exist opened for ACME-12",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      }),
+    ).toBeNull();
+
+    // 3. "Asked (agent): <question>" matches agent card (NOT existing human card)
     const agentMatched = matchCardFromList(detail.openCards, {
-      id: "ev-agent",
+      id: "ev-asked-agent",
       kind: "card",
       taskKey: "ACME-12",
-      summary: "Internal delegate check on migration index",
-      body: "Internal delegate check on migration index",
+      summary: "Asked (agent): Confirm index name matches existing naming convention.",
+      body: "Asked (agent): Confirm index name matches existing naming convention.",
       createdAt: "2026-01-01T00:00:00.000Z",
     });
     expect(agentMatched?.id).toBe("card-agent-held");
     expect(agentMatched?.holder).toBe("agent");
 
-    // 2. Ambiguous event with 2 open cards on ACME-12 returns null
+    // 4. "Asked (person): <unrelated>" returns null even with 1 unrelated human card open
     expect(
-      matchCardFromList(detail.openCards, {
-        id: "ev-ambig",
+      matchCardFromList(singleHumanCard, {
+        id: "ev-asked-unrelated",
         kind: "card",
         taskKey: "ACME-12",
-        summary: "Unrelated generic text",
-        body: "Unrelated generic text",
+        summary: "Asked (person): Completely unrelated question?",
+        body: "Asked (person): Completely unrelated question?",
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     ).toBeNull();
 
-    // 3. Exercise the production useNotifications hook end-to-end with a hidden document
+    // 5. Exercise production useNotifications hook with actual daemon bodies
     const visSpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const wrapper = ({ children }: { children: React.ReactNode }) => (
       <FactoryClientProvider client={client}>{children}</FactoryClientProvider>
@@ -742,14 +873,14 @@ describe("VAPID PushManager and localhost WS notification client", () => {
     });
     expect(result.current.status.mode).toBe("local");
 
-    // Agent-held card event on ACME-12 -> suppressed (does NOT fire human card alert!)
+    // Daemon "Asked (agent): ..." event -> suppressed
     const agentWsFrame = adaptWsFrame({
       type: "event",
       event: {
         id: "ev-agent-ws",
         kind: "card",
         task_key: "ACME-12",
-        body: "Internal delegate check on migration index",
+        body: "Asked (agent): Confirm index name matches existing naming convention.",
       },
     }) as WsEventFrame;
     await act(async () => {
@@ -758,18 +889,46 @@ describe("VAPID PushManager and localhost WS notification client", () => {
     });
     expect(showNotification).not.toHaveBeenCalled();
 
-    // Human-held card event on ACME-12 -> fires with exact card-retry-cap link
-    const humanWsFrame = adaptWsFrame({
+    // Daemon "Asked (person): <question>" event -> fires with exact card-retry-cap link
+    const askedPersonFrame = adaptWsFrame({
       type: "event",
       event: {
-        id: "ev-human-ws",
+        id: "ev-asked-person-ws",
         kind: "card",
         task_key: "ACME-12",
-        body: "Choose webhook retry retention window",
+        body: "Asked (person): How long should failed webhooks retry before moving to the dead-letter queue?",
       },
     }) as WsEventFrame;
     act(() => {
-      result.current.notifyWsEvent(humanWsFrame);
+      result.current.notifyWsEvent(askedPersonFrame);
+    });
+    await waitFor(() => {
+      expect(showNotification).toHaveBeenCalledWith(
+        "Choose webhook retry retention window",
+        expect.objectContaining({
+          tag: "card:card-retry-cap",
+          data: expect.objectContaining({
+            taskKey: "ACME-12",
+            cardId: "card-retry-cap",
+            url: "/?task=ACME-12&card=card-retry-cap",
+          }),
+        }),
+      );
+    });
+
+    // Daemon "Stop card <ID> opened ..." event -> fires with exact card-retry-cap link
+    showNotification.mockClear();
+    const stopCardFrame = adaptWsFrame({
+      type: "event",
+      event: {
+        id: "ev-stop-card-ws",
+        kind: "card",
+        task_key: "ACME-12",
+        body: "Stop card card-retry-cap opened for ACME-12",
+      },
+    }) as WsEventFrame;
+    act(() => {
+      result.current.notifyWsEvent(stopCardFrame);
     });
     await waitFor(() => {
       expect(showNotification).toHaveBeenCalledWith(
@@ -994,6 +1153,76 @@ describe("Workspace Notifications UI and click routing", () => {
 
     expect(await screen.findByText("Blocked in browser")).toBeInTheDocument();
     expect(showNotification).not.toHaveBeenCalled();
+  });
+
+  it("shows actionable Disable incomplete state after partial disable and recovers on Retry disable", async () => {
+    mockNotificationApi("granted", "granted");
+    Object.defineProperty(window, "PushManager", { configurable: true, value: class {} });
+
+    let failBrowserUnsub = true;
+    let activeSub: PushSubscription | null = {
+      endpoint: "https://push.example.test/sub/partial",
+      toJSON: () => ({
+        endpoint: "https://push.example.test/sub/partial",
+        keys: { p256dh: "k1", auth: "k2" },
+      }),
+      unsubscribe: vi.fn(async () => {
+        if (failBrowserUnsub) {
+          throw new Error("browser unsub failed");
+        }
+        activeSub = null;
+        return true;
+      }),
+    } as unknown as PushSubscription;
+
+    mockServiceWorker({
+      pushManager: {
+        getSubscription: vi.fn(async () => activeSub),
+        subscribe: vi.fn(async () => activeSub!),
+      } as unknown as PushManager,
+      showNotification: vi.fn(async () => undefined),
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+
+    renderWorkspace();
+    await screen.findByRole("heading", { name: "2 cards need you" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Notifications" }));
+    expect(await screen.findByText("Web Push active")).toBeInTheDocument();
+
+    // Daemon DELETE succeeds, browser unsubscribe fails -> shows distinct "Disable incomplete" + "Retry disable"
+    fireEvent.click(screen.getByRole("button", { name: "Disable" }));
+    expect(await screen.findByText("Disable incomplete")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry disable" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send test" })).toBeDisabled();
+
+    // Even if browser getSubscription keeps failing, status stays "cleanup-needed" (never "off")
+    expect(
+      (
+        await getNotificationStatus({
+          registration: {
+            pushManager: {
+              getSubscription: vi.fn(async () => {
+                throw new Error("lookup still broken");
+              }),
+            } as unknown as PushManager,
+          } as unknown as ServiceWorkerRegistration,
+        })
+      ).mode,
+    ).toBe("cleanup-needed");
+
+    // Retry once browser succeeds -> transitions cleanly to Off
+    failBrowserUnsub = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry disable" }));
+    expect(await screen.findByText("Off")).toBeInTheDocument();
+    fetchSpy.mockRestore();
   });
 
   it("opens Task Dashboard from /tasks/<KEY>?card=<ID>, switches from Checks to Overview once and scrolls after mount, and exits full-screen console zoom", async () => {

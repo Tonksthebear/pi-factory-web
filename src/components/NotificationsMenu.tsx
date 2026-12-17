@@ -24,6 +24,7 @@ const MODE_DISPLAY: Record<NotificationMode, { label: string; variant: BadgeVari
   "web-push": { label: "Web Push active", variant: "success" },
   local: { label: "Local notifications active", variant: "accent" },
   blocked: { label: "Blocked in browser", variant: "danger" },
+  "cleanup-needed": { label: "Disable incomplete", variant: "warning" },
 };
 
 export function NotificationsMenu({
@@ -36,13 +37,14 @@ export function NotificationsMenu({
   const [testing, setTesting] = useState(false);
 
   const isActive = status.mode === "web-push" || status.mode === "local";
+  const needsCleanup = status.mode === "cleanup-needed";
   const isBlocked = status.mode === "blocked";
   const display = MODE_DISPLAY[status.mode];
 
   const handleToggle = async () => {
     setBusy(true);
     try {
-      if (isActive) {
+      if (isActive || needsCleanup) {
         await onDisable();
         toast.success("Notifications disabled");
       } else {
@@ -98,6 +100,12 @@ export function NotificationsMenu({
             className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--success)]"
           />
         )}
+        {needsCleanup && (
+          <span
+            aria-hidden="true"
+            className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--warning)]"
+          />
+        )}
       </Popover.Trigger>
 
       <Popover.Portal>
@@ -121,9 +129,11 @@ export function NotificationsMenu({
                 ? "Push alerts arrive even when this tab is closed."
                 : status.mode === "local"
                   ? "Alerts fire in the background over the live connection when this tab is hidden."
-                  : status.mode === "blocked"
-                    ? "Allow notifications in your browser site settings, then try again."
-                    : "Get notified for cards that need you, failed gates, and merged tasks."}
+                  : status.mode === "cleanup-needed"
+                    ? "Previous disable did not finish cleaning up. Retry disable to complete cleanup."
+                    : status.mode === "blocked"
+                      ? "Allow notifications in your browser site settings, then try again."
+                      : "Get notified for cards that need you, failed gates, and merged tasks."}
             </Popover.Description>
 
             {status.isIosNonStandalone && (
@@ -134,13 +144,23 @@ export function NotificationsMenu({
 
             <div className="mt-3 flex items-center gap-2">
               <Button
-                variant={isActive ? "outline" : "primary"}
+                variant={isActive || needsCleanup ? "outline" : "primary"}
                 size="xs"
-                disabled={busy || isBlocked || (!status.localSupported && !status.pushSupported)}
+                disabled={
+                  busy ||
+                  (!needsCleanup &&
+                    (isBlocked || (!status.localSupported && !status.pushSupported)))
+                }
                 onClick={handleToggle}
                 className="flex-1 justify-center"
               >
-                {busy ? "Working..." : isActive ? "Disable" : "Enable"}
+                {busy
+                  ? "Working..."
+                  : needsCleanup
+                    ? "Retry disable"
+                    : isActive
+                      ? "Disable"
+                      : "Enable"}
               </Button>
               <Button
                 variant="outline"

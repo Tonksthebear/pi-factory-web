@@ -4,7 +4,8 @@ import { isPersonHeldCard, type CardItem, type WsEventFrame } from "./types";
 export const LOCAL_NOTIFICATIONS_STORAGE_KEY = "pi-factory-notifications-enabled";
 export const CONFIRMED_PUSH_ENDPOINT_KEY = "pi-factory-push-confirmed-endpoint";
 export const UNCONFIRMED_PUSH_ENDPOINT_KEY = "pi-factory-push-unconfirmed-endpoint";
-export const PENDING_UNSUBSCRIBE_ENDPOINT_KEY = "pi-factory-push-pending-unsubscribe";
+export const PENDING_UNSUBSCRIBE_ENDPOINTS_KEY = "pi-factory-push-pending-unsubscribes";
+export const BROWSER_CLEANUP_NEEDED_KEY = "pi-factory-push-browser-cleanup-needed";
 export const FACTORY_NAVIGATE_EVENT = "factory:navigate";
 const SERVICE_WORKER_PATH = "/sw.js";
 
@@ -30,7 +31,7 @@ export interface PushTestResponse {
   message?: string;
 }
 
-export type NotificationMode = "off" | "web-push" | "local" | "blocked";
+export type NotificationMode = "off" | "web-push" | "local" | "blocked" | "cleanup-needed";
 
 export interface NotificationStatus {
   mode: NotificationMode;
@@ -64,6 +65,7 @@ export interface PushApiOptions {
   registration?: ServiceWorkerRegistration | null;
   visibilityState?: DocumentVisibilityState;
   getVisibilityState?: () => DocumentVisibilityState;
+  getStatus?: () => NotificationStatus;
   shouldDisplay?: () => boolean;
   location?: Pick<Location, "protocol" | "hostname">;
   resolveCard?: (event: WsEventFrame["event"]) => Promise<CardItem | null>;
@@ -267,6 +269,45 @@ function writeStorage(key: string, value: string | null): void {
   }
 }
 
+function readPendingUnsubscribeEndpoints(): string[] {
+  const raw = readStorage(PENDING_UNSUBSCRIBE_ENDPOINTS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return Array.from(
+        new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0)),
+      );
+    }
+  } catch {
+    // Ignore malformed storage values
+  }
+  return [];
+}
+
+function writePendingUnsubscribeEndpoints(endpoints: string[]): void {
+  const unique = Array.from(new Set(endpoints.filter(Boolean)));
+  writeStorage(
+    PENDING_UNSUBSCRIBE_ENDPOINTS_KEY,
+    unique.length > 0 ? JSON.stringify(unique) : null,
+  );
+}
+
+function addPendingUnsubscribeEndpoint(endpoint: string): void {
+  if (!endpoint) return;
+  const current = readPendingUnsubscribeEndpoints();
+  if (!current.includes(endpoint)) {
+    writePendingUnsubscribeEndpoints([...current, endpoint]);
+  }
+}
+
+function removePendingUnsubscribeEndpoint(endpoint: string): void {
+  if (!endpoint) return;
+  const current = readPendingUnsubscribeEndpoints();
+  const next = current.filter((item) => item !== endpoint);
+  writePendingUnsubscribeEndpoints(next);
+}
+
 function readLocalPreference(): boolean {
   return readStorage(LOCAL_NOTIFICATIONS_STORAGE_KEY) === "true";
 }
@@ -335,6 +376,26 @@ export async function sendServerTestPush(
     },
     options.fetchImpl,
   );
+}
+
+async function flushPendingUnsubscribeEndpoints(
+  options: PushApiOptions,
+  excludeEndpoint?: string,
+): Promise<unknown> {
+  const pending = readPendingUnsubscribeEndpoints().filter((ep) => ep !== excludeEndpoint);
+  let firstError: unknown = null;
+  for (const endpoint of pending) {
+    try {
+      await unsubscribePushOnServer(endpoint, options);
+      removePendingUnsubscribeEndpoint(endpoint);
+    } catch (err) {
+      addPendingUnsubscribeEndpoint(endpoint);
+      if (firstError === null) {
+        firstError = err;
+      }
+    }
+  }
+  return firstError;
 }
 
 export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
@@ -453,8 +514,21 @@ export async function getNotificationStatus(
     };
   }
 
+  const browserCleanupNeeded = readStorage(BROWSER_CLEANUP_NEEDED_KEY) === "true";
+  const pendingEndpoints = readPendingUnsubscribeEndpoints();
+
+  if (browserCleanupNeeded) {
+    return {
+      mode: "cleanup-needed",
+      permission,
+      isIosNonStandalone: iosNonStandalone,
+      pushSupported,
+      localSupported,
+      endpoint: pendingEndpoints[0],
+    };
+  }
+
   const unconfirmedEndpoint = readStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY);
-  const pendingUnsubscribeEndpoint = readStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY);
 
   if (permission === "granted" && registration?.pushManager) {
     try {
@@ -470,7 +544,7 @@ export async function getNotificationStatus(
         };
       }
     } catch {
-      // Ignore getSubscription failures on unsupported origins
+      // Ignore getSubscription failures unless browser cleanup was flagged
     }
   }
 
@@ -484,14 +558,14 @@ export async function getNotificationStatus(
     };
   }
 
-  if (pendingUnsubscribeEndpoint) {
+  if (pendingEndpoints.length > 0) {
     return {
-      mode: "web-push",
+      mode: "cleanup-needed",
       permission,
       isIosNonStandalone: iosNonStandalone,
       pushSupported,
       localSupported,
-      endpoint: pendingUnsubscribeEndpoint,
+      endpoint: pendingEndpoints[0],
     };
   }
 
@@ -572,7 +646,10 @@ export async function enableNotifications(
       await subscribePushOnServer(payload, options);
       writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, subscription.endpoint);
       writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
-      writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, null);
+      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, null);
+      removePendingUnsubscribeEndpoint(subscription.endpoint);
+      // Best-effort cleanup of any previously unresolved endpoints; failures stay queued.
+      await flushPendingUnsubscribeEndpoints(options, subscription.endpoint);
       writeLocalPreference(false);
       return {
         mode: "web-push",
@@ -585,13 +662,12 @@ export async function enableNotifications(
     } catch (err) {
       webPushError = err;
       if (createdSubscription) {
-        // If POST failed with an uncertain outcome (network/timeout/5xx), reconcile the daemon too.
         if (postedToServer && !isCertainClientRejection(err)) {
           try {
             await unsubscribePushOnServer(createdSubscription.endpoint, options);
-            writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, null);
+            removePendingUnsubscribeEndpoint(createdSubscription.endpoint);
           } catch {
-            writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, createdSubscription.endpoint);
+            addPendingUnsubscribeEndpoint(createdSubscription.endpoint);
           }
         }
         try {
@@ -652,26 +728,29 @@ export async function disableNotifications(
     }
   }
 
-  const endpoint =
-    subscription?.endpoint ??
-    readStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY) ??
-    readStorage(CONFIRMED_PUSH_ENDPOINT_KEY);
-
-  if (endpoint) {
-    try {
-      await unsubscribePushOnServer(endpoint, options);
-      writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, null);
-    } catch (err) {
-      writeStorage(PENDING_UNSUBSCRIBE_ENDPOINT_KEY, endpoint);
-      throw new Error(
-        err instanceof Error
-          ? `Failed to remove push subscription from server: ${err.message}`
-          : "Failed to remove push subscription from server",
-      );
-    }
+  // Queue every known endpoint (live, previously confirmed, and any still-pending endpoints).
+  if (subscription?.endpoint) {
+    addPendingUnsubscribeEndpoint(subscription.endpoint);
+  }
+  const confirmedEndpoint = readStorage(CONFIRMED_PUSH_ENDPOINT_KEY);
+  if (confirmedEndpoint) {
+    addPendingUnsubscribeEndpoint(confirmedEndpoint);
   }
 
+  const serverError = await flushPendingUnsubscribeEndpoints(options);
+  if (serverError) {
+    throw new Error(
+      serverError instanceof Error
+        ? `Failed to remove push subscription from server: ${serverError.message}`
+        : "Failed to remove push subscription from server",
+    );
+  }
+
+  // All server endpoints are confirmed removed; now verify and clear browser state.
+  writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, null);
+
   if (lookupError) {
+    writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
     throw new Error(
       lookupError instanceof Error
         ? `Failed to verify browser push subscription state: ${lookupError.message}`
@@ -684,6 +763,7 @@ export async function disableNotifications(
     try {
       removed = await subscription.unsubscribe();
     } catch (err) {
+      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
       throw new Error(
         err instanceof Error
           ? `Failed to unsubscribe push notifications in browser: ${err.message}`
@@ -691,12 +771,13 @@ export async function disableNotifications(
       );
     }
     if (!removed) {
+      writeStorage(BROWSER_CLEANUP_NEEDED_KEY, "true");
       throw new Error("Browser failed to unsubscribe push notifications");
     }
     writeStorage(UNCONFIRMED_PUSH_ENDPOINT_KEY, null);
   }
 
-  writeStorage(CONFIRMED_PUSH_ENDPOINT_KEY, null);
+  writeStorage(BROWSER_CLEANUP_NEEDED_KEY, null);
   return getNotificationStatus({ ...options, registration });
 }
 
@@ -812,12 +893,12 @@ export async function maybeNotifyWsEvent(
   status: NotificationStatus,
   options: PushApiOptions = {},
 ): Promise<boolean> {
-  if (status.mode !== "local") {
-    return false;
-  }
-
+  const isLocalActive = () => (options.getStatus ? options.getStatus() : status).mode === "local";
   const isHidden = () => readVisibilityState(options) === "hidden";
-  if (!isHidden()) {
+  const canStillDisplay = () =>
+    isLocalActive() && isHidden() && (options.shouldDisplay ? options.shouldDisplay() : true);
+
+  if (!canStillDisplay()) {
     return false;
   }
 
@@ -837,7 +918,7 @@ export async function maybeNotifyWsEvent(
       } catch {
         return false;
       }
-      if (!isHidden()) {
+      if (!canStillDisplay()) {
         return false;
       }
       if (!resolvedCard || !isPersonHeldCard(resolvedCard)) {
@@ -862,14 +943,14 @@ export async function maybeNotifyWsEvent(
     return false;
   }
 
-  if (!isHidden()) {
+  if (!canStillDisplay()) {
     return false;
   }
 
   try {
     return await showLocalNotification(payload, {
       ...options,
-      shouldDisplay: () => isHidden() && (options.shouldDisplay ? options.shouldDisplay() : true),
+      shouldDisplay: canStillDisplay,
     });
   } catch {
     return false;
