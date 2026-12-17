@@ -46,7 +46,6 @@ describe("pi-factory workspace UI", () => {
   it("renders the desktop 3-pane workspace and excludes agent-held cards from Needs you", async () => {
     renderDemoApp(true);
 
-    // Demo has 2 person-held cards and 1 agent-held card; Needs you counts only person-held cards
     expect(await screen.findByRole("heading", { name: "2 cards need you" })).toBeInTheDocument();
     expect(screen.getByText("2 running")).toBeInTheDocument();
 
@@ -116,11 +115,9 @@ describe("pi-factory workspace UI", () => {
       within(detail).getByText("Add exponential backoff worker for failed webhook deliveries"),
     ).toBeInTheDocument();
 
-    // Count acceptance criteria items directly in the ordered list
     const criteriaList = within(detail).getByRole("list", { name: "Acceptance criteria" });
     expect(within(criteriaList).getAllByRole("listitem")).toHaveLength(3);
 
-    // Agent-held card is marked as held by agent
     expect(within(detail).getByText("Held by agent")).toBeInTheDocument();
     expect(within(detail).getByText(/Gate runs \(2\)/)).toBeInTheDocument();
     expect(within(detail).getByText(/Round 2 · verify/)).toBeInTheDocument();
@@ -150,9 +147,8 @@ describe("pi-factory workspace UI", () => {
     fireEvent.change(titleInput, { target: { value: "Add CSV export header" } });
     fireEvent.change(requestInput, { target: { value: "Include column names in exported CSV files." } });
 
-    // Trigger a live bootstrap refresh while the dialog is open
     await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap() });
+      await queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap("demo") });
     });
 
     expect(titleInput).toHaveValue("Add CSV export header");
@@ -167,11 +163,10 @@ describe("pi-factory workspace UI", () => {
     expect(document.documentElement.getAttribute("data-theme")).not.toBe(initialTheme);
   });
 
-  it("scopes thread composer drafts per thread and keeps draft on failed send", async () => {
+  it("scopes drafts and pending sends per thread and keeps draft on failed send", async () => {
     const { client } = renderDemoApp(true);
     await screen.findByRole("heading", { name: "2 cards need you" });
 
-    // Open Agents tab and select thread A
     fireEvent.click(screen.getByRole("tab", { name: /Agents/ }));
     fireEvent.click(screen.getByText("ACME-12 Builder"));
 
@@ -179,28 +174,44 @@ describe("pi-factory workspace UI", () => {
     fireEvent.change(inputA, { target: { value: "Draft for ACME-12" } });
     expect(inputA).toHaveValue("Draft for ACME-12");
 
-    // Switch to thread B -> draft should be empty
+    // Start an in-flight send on thread A
+    let rejectA: ((err: Error) => void) | null = null;
+    const runOpSpy = vi.spyOn(client, "runOperation").mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectA = reject;
+        }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Switch to thread B and send a message there -> does not clear thread A's pending state
     fireEvent.click(screen.getByText("NSTAR-2 Builder"));
     const inputB = await screen.findByLabelText("Send message to thread");
     expect(inputB).toHaveValue("");
-
-    // Switch back to thread A -> draft is restored
-    fireEvent.click(screen.getByText("ACME-12 Builder"));
-    const inputARestored = await screen.findByLabelText("Send message to thread");
-    expect(inputARestored).toHaveValue("Draft for ACME-12");
-
-    // Fail the send and verify draft is preserved
-    const runOpSpy = vi.spyOn(client, "runOperation").mockRejectedValueOnce(new Error("Daemon busy"));
+    fireEvent.change(inputB, { target: { value: "Hello B" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
+    // Return to thread A while A's first send is still pending -> Send remains disabled
+    fireEvent.click(screen.getByText("ACME-12 Builder"));
+    expect(screen.getByLabelText("Send message to thread")).toHaveValue("Draft for ACME-12");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Reject A's send -> draft stays intact and Send re-enables
+    await act(async () => {
+      rejectA?.(new Error("Daemon busy"));
+    });
+
     await waitFor(() => {
-      expect(runOpSpy).toHaveBeenCalledWith("tell", {
-        threadId: "thr-acme-12-build",
-        taskKey: "ACME-12",
-        message: "Draft for ACME-12",
-      });
+      expect(screen.getByRole("button", { name: "Send" })).not.toBeDisabled();
     });
     expect(screen.getByLabelText("Send message to thread")).toHaveValue("Draft for ACME-12");
+    expect(runOpSpy).toHaveBeenCalledWith(
+      "tell",
+      { threadId: "thr-acme-12-build", text: "Draft for ACME-12" },
+      "demo",
+    );
   });
 
   it("renders mobile bottom-tab navigation and clears selected ticket when switching tabs", async () => {
@@ -214,20 +225,16 @@ describe("pi-factory workspace UI", () => {
     expect(within(nav).getByRole("button", { name: /Threads/ })).toBeInTheDocument();
     expect(within(nav).getByRole("button", { name: /Projects/ })).toBeInTheDocument();
 
-    // Open ACME-12 ticket detail from Today
     fireEvent.click(screen.getAllByRole("button", { name: "ACME-12" })[0]!);
     expect(await screen.findByRole("article", { name: "Ticket ACME-12" })).toBeInTheDocument();
 
-    // Switch to Work bottom tab -> ticket detail clears and Work filter renders
     fireEvent.click(within(nav).getByRole("button", { name: /Work/ }));
     expect(screen.queryByRole("article", { name: "Ticket ACME-12" })).not.toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Filter work items" })).toBeInTheDocument();
 
-    // Switch to Projects tab
     fireEvent.click(within(nav).getByRole("button", { name: /Projects/ }));
     expect(screen.getByRole("complementary", { name: "Projects and goals" })).toBeInTheDocument();
 
-    // Switch to Threads tab and open a thread
     fireEvent.click(within(nav).getByRole("button", { name: /Threads/ }));
     fireEvent.click(screen.getByText("NSTAR-2 Builder"));
     expect(
@@ -235,7 +242,7 @@ describe("pi-factory workspace UI", () => {
     ).toBeInTheDocument();
   });
 
-  it("fires toast notifications for daemon card, merged, and tell-person WS events with body", async () => {
+  it("notifies only for new person-held cards after refresh and fires merged WS event toasts", async () => {
     setViewportDesktop(true);
     let activeSocket: {
       onopen: ((ev: Event) => void) | null;
@@ -258,6 +265,8 @@ describe("pi-factory workspace UI", () => {
       }
     }
 
+    const openCards: Array<Record<string, unknown>> = [];
+
     const client = new FactoryClient({
       baseUrl: "http://127.0.0.1:4310",
       demo: false,
@@ -266,9 +275,17 @@ describe("pi-factory workspace UI", () => {
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
-            projects: [],
-            tasks: [],
-            openCards: [],
+            projects: [{ id: "proj-acme", name: "acme-api", key_prefix: "ACME" }],
+            tasks: [
+              {
+                key: "ACME-12",
+                project_id: "proj-acme",
+                title: "Backoff",
+                phase: "building",
+                paused: false,
+              },
+            ],
+            openCards,
             delegateNotes: [],
             threads: [],
             pipelines: [],
@@ -284,19 +301,53 @@ describe("pi-factory workspace UI", () => {
     render(<App client={client} />);
     await screen.findByRole("heading", { name: "Nothing needs you" });
 
+    // Agent-held card arrives -> refresh happens, NO "New card needs you" toast
+    openCards.push({
+      id: "card-agent-1",
+      task_key: "ACME-12",
+      title: "Agent internal check",
+      summary: "Held by agent",
+      question: "Check index",
+      holder: "agent",
+      status: "open",
+      options_json: "[]",
+    });
+
     act(() => {
       activeSocket?.onopen?.(new Event("open"));
       activeSocket?.onmessage?.(
         new MessageEvent("message", {
           data: JSON.stringify({
             type: "event",
-            event: {
-              id: "e-card",
-              kind: "card",
-              body: "Approve database index",
-              task_key: "ACME-12",
-              created_at: "2026-12-17T19:00:00.000Z",
-            },
+            event: { id: "e-1", kind: "card", body: "Agent card", task_key: "ACME-12" },
+          }),
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Nothing needs you" })).toBeInTheDocument();
+    });
+    expect(infoSpy).not.toHaveBeenCalled();
+
+    // Person-held card arrives -> refresh triggers "New card needs you"
+    openCards.push({
+      id: "card-person-1",
+      task_key: "ACME-12",
+      title: "Approve database index",
+      summary: "Needs human approval",
+      question: "Approve index?",
+      holder: "person",
+      status: "open",
+      options_json: JSON.stringify([{ id: "yes", label: "Yes" }]),
+    });
+
+    act(() => {
+      activeSocket?.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "event",
+            event: { id: "e-2", kind: "card", body: "Approve database index", task_key: "ACME-12" },
           }),
         }),
       );
@@ -305,19 +356,20 @@ describe("pi-factory workspace UI", () => {
           data: JSON.stringify({
             type: "event",
             event: {
-              id: "e-merged",
+              id: "e-3",
               kind: "merged",
               body: "ACME-12 merged into main",
               task_key: "ACME-12",
-              created_at: "2026-12-17T19:01:00.000Z",
             },
           }),
         }),
       );
     });
 
-    expect(infoSpy).toHaveBeenCalledWith("New card needs you", {
-      description: "Approve database index",
+    await waitFor(() => {
+      expect(infoSpy).toHaveBeenCalledWith("New card needs you", {
+        description: "Approve database index",
+      });
     });
     expect(successSpy).toHaveBeenCalledWith("Task merged", {
       description: "ACME-12 merged into main",

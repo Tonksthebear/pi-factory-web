@@ -1,42 +1,43 @@
 import {
   isPersonHeldCard,
   type AcceptanceCriterion,
-  BootstrapResponse,
-  CardItem,
-  CardOption,
-  CheckOutcome,
-  CreateTaskPayload,
-  CreateTicketPayload,
-  CriterionStatus,
-  DecidePayload,
-  DelegateInfo,
-  DelegateNote,
-  DelegateStatus,
-  FactoryEvent,
-  FactoryOperationName,
-  GateCheckResult,
-  GateReviewResult,
-  GateRun,
-  OperationPayload,
-  OperationResponse,
-  PipelineSummary,
-  ProjectSummary,
-  ReviewOutcome,
-  SwapThreadPayload,
-  TaskDependency,
-  TaskDetail,
-  TaskKeyPayload,
-  TaskKind,
-  TaskPhase,
-  TaskSummary,
-  TellPersonPayload,
-  ThreadMessagePayload,
-  ThreadStatus,
-  ThreadSummary,
-  ThreadTranscript,
-  TranscriptEntry,
-  TranscriptEntryKind,
-  WsFrame,
+  type BootstrapResponse,
+  type CardItem,
+  type CardOption,
+  type CheckOutcome,
+  type CreateTaskPayload,
+  type CreateTicketPayload,
+  type CriterionStatus,
+  type DecidePayload,
+  type DelegateInfo,
+  type DelegateNote,
+  type DelegateStatus,
+  type FactoryEvent,
+  type FactoryOperationName,
+  type GateCheckResult,
+  type GateReviewResult,
+  type GateRun,
+  type OperationPayload,
+  type OperationResponse,
+  type PipelineSummary,
+  type ProjectSummary,
+  type ReviewOutcome,
+  type SteerOrMessagePayload,
+  type SwapThreadPayload,
+  type TaskDependency,
+  type TaskDetail,
+  type TaskKeyPayload,
+  type TaskKind,
+  type TaskPhase,
+  type TaskSummary,
+  type TellPayload,
+  type TellPersonPayload,
+  type ThreadStatus,
+  type ThreadSummary,
+  type ThreadTranscript,
+  type TranscriptEntry,
+  type TranscriptEntryKind,
+  type WsFrame,
 } from "./types";
 
 type JsonRecord = Record<string, unknown>;
@@ -69,15 +70,29 @@ function asBoolean(value: unknown, fallback = false): boolean {
   return fallback;
 }
 
-function parseJsonArray(raw: unknown): unknown[] {
-  if (Array.isArray(raw)) return raw;
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+function asIsoTimestamp(value: unknown, fallback = new Date(0).toISOString()): string {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value < 1_000_000_000_000 ? value * 1000 : value;
+    return new Date(ms).toISOString();
   }
+  if (typeof value === "string" && value.length > 0) {
+    return value;
+  }
+  return fallback;
+}
+
+function parseJsonValue(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw.trim()) return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseJsonArray(raw: unknown): unknown[] {
+  const parsed = parseJsonValue(raw);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 function normalizePhase(raw: unknown): TaskPhase {
@@ -94,7 +109,15 @@ function normalizePhase(raw: unknown): TaskPhase {
   ) {
     return val;
   }
-  if (val === "working" || val === "gating" || val === "acting") return "running";
+  if (
+    val === "building" ||
+    val === "merging" ||
+    val === "working" ||
+    val === "gating" ||
+    val === "acting"
+  ) {
+    return "running";
+  }
   if (val === "drafting" || val === "shaping") return "queued";
   return "active";
 }
@@ -110,7 +133,9 @@ function normalizeThreadStatus(raw: unknown): ThreadStatus {
   ) {
     return val;
   }
-  if (val === "active" || val === "working") return "running";
+  if (val === "active" || val === "working" || val === "streaming" || val === "busy") {
+    return "running";
+  }
   return "idle";
 }
 
@@ -119,12 +144,13 @@ function normalizeDelegateStatus(raw: unknown): DelegateStatus {
   if (val === "active" || val === "idle" || val === "waiting" || val === "paused") {
     return val;
   }
-  if (val === "running" || val === "working") return "active";
+  if (val === "running" || val === "working" || val === "busy") return "active";
   return "idle";
 }
 
-function normalizeKind(raw: unknown): TaskKind {
-  const val = asString(raw, "task").toLowerCase();
+function normalizeKind(rec: JsonRecord): TaskKind {
+  if (asBoolean(rec.is_goal, false)) return "goal";
+  const val = asString(rec.kind, "task").toLowerCase();
   if (val === "goal" || val === "ticket" || val === "task") return val;
   return "task";
 }
@@ -147,7 +173,7 @@ function adaptCardOptions(rawOptions: unknown): CardOption[] {
   });
 }
 
-export function adaptCard(raw: unknown): CardItem {
+export function adaptCard(raw: unknown, fallbackProjectId = ""): CardItem {
   const rec = asRecord(raw);
   const rawKind = asString(rec.kind, "decision").toLowerCase();
   const kind: CardItem["kind"] =
@@ -155,32 +181,30 @@ export function adaptCard(raw: unknown): CardItem {
       ? rawKind
       : "decision";
 
-  const holder = asString(
-    rec.holder ?? rec.held_by ?? rec.holder_kind ?? rec.holderKind,
-    "person",
-  );
-
-  const options = adaptCardOptions(rec.options ?? rec.options_json ?? rec.optionsJson);
+  const holder = asString(rec.holder, "person");
+  const status = asOptionalString(rec.status);
+  const options = adaptCardOptions(rec.options_json ?? rec.options);
 
   return {
     id: asString(rec.id, "card-unknown"),
-    taskKey: asOptionalString(rec.taskKey ?? rec.task_key ?? rec.key),
-    projectId: asString(rec.projectId ?? rec.project_id ?? rec.project),
+    taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
+    projectId: asString(rec.project_id ?? rec.projectId, fallbackProjectId),
     title: asString(rec.title ?? rec.summary, "Decision needed"),
     summary: asString(rec.summary ?? rec.body ?? rec.question),
     question: asString(rec.question ?? rec.prompt ?? rec.summary),
     kind,
     holder,
+    status,
     options,
     threadId: asOptionalString(rec.threadId ?? rec.thread_id),
-    author: asOptionalString(rec.author ?? rec.from),
-    createdAt: asString(rec.createdAt ?? rec.created_at, new Date(0).toISOString()),
+    author: asOptionalString(rec.author),
+    createdAt: asIsoTimestamp(rec.created_at ?? rec.createdAt),
   };
 }
 
 export function adaptTask(raw: unknown): TaskSummary {
   const rec = asRecord(raw);
-  const pipelineVal = rec.pipeline ?? rec.pipeline_id ?? rec.pipelineId;
+  const pipelineVal = rec.pipeline ?? rec.pipeline_id;
   const pipeline =
     typeof pipelineVal === "string"
       ? pipelineVal
@@ -200,25 +224,66 @@ export function adaptTask(raw: unknown): TaskSummary {
 
   return {
     key: asString(rec.key),
-    projectId: asString(rec.projectId ?? rec.project_id ?? rec.project),
+    projectId: asString(rec.project_id ?? rec.projectId),
     title: asString(rec.title),
-    kind: normalizeKind(rec.kind),
-    phase: normalizePhase(rec.phase ?? rec.status),
+    kind: normalizeKind(rec),
+    phase: normalizePhase(rec.phase),
     stage,
     pipeline,
     paused: asBoolean(rec.paused, false),
-    parentKey: asOptionalString(rec.parentKey ?? rec.parent_key ?? rec.goal_key),
-    childKeys: Array.isArray(rec.childKeys ?? rec.child_keys)
-      ? asArray(rec.childKeys ?? rec.child_keys).map((k) => asString(k)).filter(Boolean)
+    parentKey: asOptionalString(rec.parent_key ?? rec.parentKey),
+    childKeys: Array.isArray(rec.child_keys ?? rec.childKeys)
+      ? asArray(rec.child_keys ?? rec.childKeys).map((k) => asString(k)).filter(Boolean)
       : undefined,
-    openCardCount: asNumber(rec.openCardCount ?? rec.open_card_count, 0),
+    openCardCount: asNumber(rec.open_card_count ?? rec.openCardCount, 0),
     activeThreadId: asOptionalString(
-      rec.activeThreadId ?? rec.active_thread_id ?? rec.threadId ?? rec.thread_id,
+      rec.worker_thread_id ?? rec.threadId ?? rec.activeThreadId,
     ),
     branch: asOptionalString(rec.branch),
     priority,
-    createdAt: asString(rec.createdAt ?? rec.created_at, new Date(0).toISOString()),
-    updatedAt: asString(rec.updatedAt ?? rec.updated_at, new Date(0).toISOString()),
+    createdAt: asIsoTimestamp(rec.created_at ?? rec.createdAt),
+    updatedAt: asIsoTimestamp(rec.updated_at ?? rec.updatedAt),
+  };
+}
+
+function extractTokens(rec: JsonRecord): { input: number; output: number; total: number } {
+  const rawTokens = rec.tokens;
+  if (typeof rawTokens === "number" && Number.isFinite(rawTokens)) {
+    return { input: 0, output: 0, total: rawTokens };
+  }
+  if (rawTokens && typeof rawTokens === "object") {
+    const t = asRecord(rawTokens);
+    const input = asNumber(t.input ?? t.inputTokens ?? t.input_tokens, 0);
+    const output = asNumber(t.output ?? t.outputTokens ?? t.output_tokens, 0);
+    const total = asNumber(t.total ?? t.totalTokens ?? t.total_tokens, input + output);
+    return { input, output, total };
+  }
+  const input = asNumber(rec.input_tokens ?? rec.inputTokens, 0);
+  const output = asNumber(rec.output_tokens ?? rec.outputTokens, 0);
+  const total = asNumber(rec.total_tokens ?? rec.totalTokens, input + output);
+  return { input, output, total };
+}
+
+export function adaptThread(raw: unknown): ThreadSummary {
+  const rec = asRecord(raw);
+  const id = asString(rec.threadId ?? rec.id);
+  const tokens = extractTokens(rec);
+  return {
+    id,
+    projectId: asString(rec.project_id ?? rec.projectId),
+    taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
+    title: asString(rec.targetLabel ?? rec.title, id || "Thread"),
+    role: asString(rec.role, "agent"),
+    model: asString(rec.model, "unknown"),
+    status: normalizeThreadStatus(rec.state ?? rec.status),
+    inputTokens: tokens.input,
+    outputTokens: tokens.output,
+    totalTokens: tokens.total,
+    startedAt: asIsoTimestamp(rec.started_at ?? rec.startedAt),
+    updatedAt: asIsoTimestamp(rec.updated_at ?? rec.updatedAt),
+    lastMessagePreview: asOptionalString(
+      rec.last_message_preview ?? rec.lastMessagePreview ?? rec.preview,
+    ),
   };
 }
 
@@ -227,15 +292,15 @@ export function adaptProject(raw: unknown): ProjectSummary {
   const rawDelegate = rec.delegate ? asRecord(rec.delegate) : null;
   const delegate: DelegateInfo | undefined = rawDelegate
     ? {
-        name: asString(rawDelegate.name ?? rawDelegate.id, "delegate"),
-        status: normalizeDelegateStatus(rawDelegate.status),
-        startedAt: asOptionalString(rawDelegate.startedAt ?? rawDelegate.started_at),
+        name: asString(rawDelegate.name, "delegate"),
+        status: normalizeDelegateStatus(rawDelegate.state ?? rawDelegate.status),
+        startedAt: asOptionalString(rawDelegate.started_at ?? rawDelegate.startedAt),
         elapsedSeconds: asNumber(
-          rawDelegate.elapsedSeconds ?? rawDelegate.elapsed_seconds,
+          rawDelegate.elapsed_seconds ?? rawDelegate.elapsedSeconds,
           0,
         ),
         currentFocus: asOptionalString(
-          rawDelegate.currentFocus ?? rawDelegate.current_focus,
+          rawDelegate.current_focus ?? rawDelegate.currentFocus,
         ),
       }
     : undefined;
@@ -243,11 +308,11 @@ export function adaptProject(raw: unknown): ProjectSummary {
   return {
     id: asString(rec.id),
     name: asString(rec.name, asString(rec.id)),
-    keyPrefix: asString(rec.keyPrefix ?? rec.key_prefix, "TASK"),
+    keyPrefix: asString(rec.key_prefix ?? rec.keyPrefix, "TASK"),
     description: asOptionalString(rec.description),
     delegate,
-    activeTaskCount: asNumber(rec.activeTaskCount ?? rec.active_task_count, 0),
-    openCardCount: asNumber(rec.openCardCount ?? rec.open_card_count, 0),
+    activeTaskCount: asNumber(rec.active_task_count ?? rec.activeTaskCount, 0),
+    openCardCount: asNumber(rec.open_card_count ?? rec.openCardCount, 0),
   };
 }
 
@@ -255,81 +320,122 @@ export function adaptDelegateNote(raw: unknown): DelegateNote {
   const rec = asRecord(raw);
   return {
     id: asString(rec.id, `note-${Math.random().toString(36).slice(2, 8)}`),
-    projectId: asString(rec.projectId ?? rec.project_id ?? rec.project),
-    projectName: asString(rec.projectName ?? rec.project_name ?? rec.project, "project"),
-    delegateName: asString(rec.delegateName ?? rec.delegate_name ?? rec.author, "delegate"),
-    message: asString(rec.message ?? rec.body ?? rec.text),
-    taskKey: asOptionalString(rec.taskKey ?? rec.task_key),
-    createdAt: asString(rec.createdAt ?? rec.created_at, new Date(0).toISOString()),
-  };
-}
-
-export function adaptThread(raw: unknown): ThreadSummary {
-  const rec = asRecord(raw);
-  const id = asString(rec.id ?? rec.threadId ?? rec.thread_id);
-  const inputTokens = asNumber(rec.inputTokens ?? rec.input_tokens, 0);
-  const outputTokens = asNumber(rec.outputTokens ?? rec.output_tokens, 0);
-  const totalTokens = asNumber(
-    rec.totalTokens ?? rec.total_tokens,
-    inputTokens + outputTokens,
-  );
-  return {
-    id,
-    projectId: asString(rec.projectId ?? rec.project_id ?? rec.project),
-    taskKey: asOptionalString(rec.taskKey ?? rec.task_key),
-    title: asString(rec.title ?? rec.label, id || "Thread"),
-    role: asString(rec.role, "agent"),
-    model: asString(rec.model, "unknown"),
-    status: normalizeThreadStatus(rec.status),
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    startedAt: asString(rec.startedAt ?? rec.started_at, new Date(0).toISOString()),
-    updatedAt: asString(rec.updatedAt ?? rec.updated_at, new Date(0).toISOString()),
-    lastMessagePreview: asOptionalString(
-      rec.lastMessagePreview ?? rec.last_message_preview ?? rec.preview,
-    ),
+    projectId: asString(rec.project_id ?? rec.projectId),
+    projectName: asString(rec.project_name ?? rec.projectName, "project"),
+    delegateName: asString(rec.delegate_name ?? rec.delegateName ?? rec.author, "delegate"),
+    message: asString(rec.body ?? rec.message ?? rec.text),
+    taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
+    createdAt: asIsoTimestamp(rec.created_at ?? rec.createdAt),
   };
 }
 
 export function adaptPipeline(raw: unknown): PipelineSummary {
   const rec = asRecord(raw);
-  const rawStages = asArray(rec.stages).map((s) =>
+  const inner =
+    rec.pipeline && typeof rec.pipeline === "object" ? asRecord(rec.pipeline) : rec;
+  const rawStages = asArray(inner.stages).map((s) =>
     typeof s === "string" ? s : asString(asRecord(s).name ?? asRecord(s).id),
   );
+  const defaultFor = Array.isArray(rec.defaultFor)
+    ? rec.defaultFor.map((item) => asString(item)).filter(Boolean)
+    : undefined;
   return {
-    id: asString(rec.id ?? rec.name),
-    name: asString(rec.name ?? rec.id),
-    description: asOptionalString(rec.description),
+    id: asString(inner.id ?? inner.name),
+    name: asString(inner.name ?? inner.id),
+    description: asOptionalString(inner.description),
     stages: rawStages.filter(Boolean),
+    builtin: typeof rec.builtin === "boolean" ? rec.builtin : undefined,
+    defaultFor,
   };
 }
 
 export function adaptBootstrap(raw: unknown): BootstrapResponse {
   const rec = asRecord(raw);
-  const openCards = asArray(rec.openCards ?? rec.open_cards ?? rec.cards).map(adaptCard);
+  const rawTasks = asArray(rec.tasks).map(adaptTask);
+
+  // Mark any task that has children referencing it via parentKey as a goal
+  const parentKeysWithChildren = new Set<string>();
+  const childrenByParent = new Map<string, string[]>();
+  for (const task of rawTasks) {
+    if (task.parentKey) {
+      parentKeysWithChildren.add(task.parentKey);
+      const list = childrenByParent.get(task.parentKey) ?? [];
+      list.push(task.key);
+      childrenByParent.set(task.parentKey, list);
+    }
+  }
+
+  const tasksWithGoals = rawTasks.map((task) => {
+    const inferredChildren = childrenByParent.get(task.key);
+    const isGoal = task.kind === "goal" || parentKeysWithChildren.has(task.key);
+    return {
+      ...task,
+      kind: isGoal ? ("goal" as const) : task.kind,
+      childKeys: task.childKeys ?? inferredChildren,
+    };
+  });
+
+  const taskProjectByKey = new Map(tasksWithGoals.map((t) => [t.key, t.projectId]));
+
+  const openCards = asArray(rec.openCards ?? rec.cards)
+    .map((item) => {
+      const cardRec = asRecord(item);
+      const taskKey = asOptionalString(cardRec.task_key ?? cardRec.taskKey);
+      const fallbackProjectId = taskKey ? (taskProjectByKey.get(taskKey) ?? "") : "";
+      return adaptCard(item, fallbackProjectId);
+    })
+    .filter((card) => !card.status || card.status === "open");
+
   const personCards = openCards.filter(isPersonHeldCard);
+  const threads = asArray(rec.threads).map(adaptThread);
+
   const projects = asArray(rec.projects).map((item) => {
     const project = adaptProject(item);
+    let delegate = project.delegate;
+    if (!delegate) {
+      const delegateThread = threads.find(
+        (th) =>
+          th.role.toLowerCase() === "delegate" &&
+          (th.projectId === project.id || th.title.toLowerCase().includes(project.name.toLowerCase())),
+      );
+      if (delegateThread) {
+        const startedMs = new Date(delegateThread.startedAt).getTime();
+        const updatedMs = new Date(delegateThread.updatedAt).getTime();
+        const elapsedSeconds =
+          Number.isFinite(startedMs) && Number.isFinite(updatedMs) && updatedMs > startedMs
+            ? Math.floor((updatedMs - startedMs) / 1000)
+            : 0;
+        delegate = {
+          name: delegateThread.title,
+          status: normalizeDelegateStatus(delegateThread.status),
+          startedAt: delegateThread.startedAt,
+          elapsedSeconds,
+          currentFocus: delegateThread.lastMessagePreview,
+        };
+      }
+    }
     return {
       ...project,
+      delegate,
+      activeTaskCount: tasksWithGoals.filter(
+        (t) =>
+          t.projectId === project.id &&
+          (t.phase === "running" || t.phase === "active" || t.phase === "review"),
+      ).length,
       openCardCount: personCards.filter((c) => c.projectId === project.id).length,
     };
   });
-  const tasks = asArray(rec.tasks).map((item) => {
-    const task = adaptTask(item);
-    return {
-      ...task,
-      openCardCount: personCards.filter((c) => c.taskKey === task.key).length,
-    };
-  });
-  const delegateNotes = asArray(
-    rec.delegateNotes ?? rec.delegate_notes ?? rec.notes,
-  ).map(adaptDelegateNote);
-  const threads = asArray(rec.threads).map(adaptThread);
+
+  const tasks = tasksWithGoals.map((task) => ({
+    ...task,
+    openCardCount: personCards.filter((c) => c.taskKey === task.key).length,
+  }));
+
+  const delegateNotes = asArray(rec.delegateNotes).map(adaptDelegateNote);
   const pipelines = asArray(rec.pipelines).map(adaptPipeline);
 
   return {
+    source: "live",
     projects,
     tasks,
     openCards,
@@ -340,87 +446,146 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
   };
 }
 
-function adaptCriterion(raw: unknown, idx: number): AcceptanceCriterion {
-  if (typeof raw === "string") {
-    return { number: idx + 1, text: raw, status: "pending" };
+function adaptProofsAndEvidence(
+  proofsJson: unknown,
+  evidenceJson: unknown,
+): AcceptanceCriterion[] {
+  const proofs = parseJsonArray(proofsJson);
+  const parsedEvidence = parseJsonValue(evidenceJson);
+
+  const evidenceByNumber = new Map<number, { result?: string; evidence?: string }>();
+  if (Array.isArray(parsedEvidence)) {
+    for (const item of parsedEvidence) {
+      const rec = asRecord(item);
+      const num = asNumber(rec.criterion ?? rec.number, 0);
+      if (num > 0) {
+        evidenceByNumber.set(num, {
+          result: asOptionalString(rec.result),
+          evidence: asOptionalString(rec.evidence),
+        });
+      }
+    }
+  } else if (parsedEvidence && typeof parsedEvidence === "object") {
+    for (const [k, v] of Object.entries(asRecord(parsedEvidence))) {
+      const num = Number(k);
+      if (!Number.isFinite(num)) continue;
+      if (typeof v === "string") {
+        evidenceByNumber.set(num, { evidence: v });
+      } else if (v && typeof v === "object") {
+        const rec = asRecord(v);
+        evidenceByNumber.set(num, {
+          result: asOptionalString(rec.result),
+          evidence: asOptionalString(rec.evidence),
+        });
+      }
+    }
   }
-  const rec = asRecord(raw);
-  const rawStatus = asString(rec.status, "pending").toLowerCase();
-  const status: CriterionStatus =
-    rawStatus === "passed" ||
-    rawStatus === "failed" ||
-    rawStatus === "in_progress" ||
-    rawStatus === "pending"
-      ? rawStatus
-      : rawStatus === "done" || rawStatus === "met"
-        ? "passed"
-        : "pending";
-  return {
-    number: asNumber(rec.number ?? rec.index, idx + 1),
-    text: asString(rec.text ?? rec.criterion ?? rec.description),
-    status,
-    result: asOptionalString(rec.result ?? rec.summary),
-    evidence: asOptionalString(rec.evidence ?? rec.proof),
-  };
+
+  return proofs.map((item, idx) => {
+    const number = idx + 1;
+    const ev = evidenceByNumber.get(number);
+    if (typeof item === "string") {
+      return {
+        number,
+        text: item,
+        status: ev?.evidence || ev?.result ? "passed" : "pending",
+        result: ev?.result,
+        evidence: ev?.evidence,
+      };
+    }
+    const rec = asRecord(item);
+    const critNum = asNumber(rec.number ?? rec.criterion, number);
+    const matchedEv = evidenceByNumber.get(critNum) ?? ev;
+    const rawStatus = asString(rec.status, "").toLowerCase();
+    let status: CriterionStatus = "pending";
+    if (
+      rawStatus === "passed" ||
+      rawStatus === "failed" ||
+      rawStatus === "in_progress" ||
+      rawStatus === "pending"
+    ) {
+      status = rawStatus;
+    } else if (rawStatus === "done" || rawStatus === "met") {
+      status = "passed";
+    } else if (matchedEv?.evidence || matchedEv?.result || rec.evidence || rec.result) {
+      status = "passed";
+    }
+    return {
+      number: critNum,
+      text: asString(rec.text ?? rec.description ?? rec.criterion),
+      status,
+      result: asOptionalString(rec.result) ?? matchedEv?.result,
+      evidence: asOptionalString(rec.evidence) ?? matchedEv?.evidence,
+    };
+  });
 }
 
-function adaptGateCheck(raw: unknown, idx: number): GateCheckResult {
-  const rec = asRecord(raw);
-  const rawOutcome = asString(rec.outcome ?? rec.status, "pending").toLowerCase();
-  const outcome: CheckOutcome =
-    rawOutcome === "passed" ||
-    rawOutcome === "failed" ||
-    rawOutcome === "running" ||
-    rawOutcome === "skipped" ||
-    rawOutcome === "pending"
-      ? rawOutcome
-      : rawOutcome === "pass" || rawOutcome === "ok"
-        ? "passed"
-        : rawOutcome === "fail" || rawOutcome === "error"
-          ? "failed"
-          : "pending";
-  return {
-    id: asString(rec.id, `check-${idx}`),
-    name: asString(rec.name ?? rec.label, `Check ${idx + 1}`),
-    command: asString(rec.command ?? rec.cmd),
-    outcome,
-    durationMs:
-      typeof rec.durationMs === "number"
-        ? rec.durationMs
-        : typeof rec.duration_ms === "number"
-          ? rec.duration_ms
-          : undefined,
-    output: asOptionalString(rec.output ?? rec.tail ?? rec.log),
-  };
+function adaptDependenciesFromJson(dependsOnJson: unknown): TaskDependency[] {
+  const items = parseJsonArray(dependsOnJson);
+  return items
+    .map((item): TaskDependency | null => {
+      if (typeof item === "string" && item.trim()) {
+        return {
+          key: item.trim(),
+          title: item.trim(),
+          phase: "queued",
+          relation: "blocked_by",
+        };
+      }
+      if (item && typeof item === "object") {
+        const rec = asRecord(item);
+        const key = asString(rec.key);
+        if (!key) return null;
+        return {
+          key,
+          title: asString(rec.title, key),
+          phase: normalizePhase(rec.phase),
+          relation: rec.relation === "blocks" ? "blocks" : "blocked_by",
+        };
+      }
+      return null;
+    })
+    .filter((d): d is TaskDependency => d !== null);
 }
 
-function adaptGateReview(raw: unknown, idx: number): GateReviewResult {
-  const rec = asRecord(raw);
-  const rawOutcome = asString(rec.outcome ?? rec.status ?? rec.verdict, "pending").toLowerCase();
-  const outcome: ReviewOutcome =
-    rawOutcome === "approved" ||
-    rawOutcome === "changes_requested" ||
-    rawOutcome === "running" ||
-    rawOutcome === "pending"
-      ? rawOutcome
-      : rawOutcome === "approve"
-        ? "approved"
-        : rawOutcome === "request_changes" || rawOutcome === "rejected"
-          ? "changes_requested"
-          : "pending";
-  const rawFindings = asArray(rec.findings).map((f) =>
-    typeof f === "string" ? f : asString(asRecord(f).summary ?? asRecord(f).text),
-  );
-  return {
-    id: asString(rec.id, `review-${idx}`),
-    reviewer: asString(rec.reviewer ?? rec.role ?? rec.author, "Reviewer"),
-    outcome,
-    summary: asString(rec.summary ?? rec.body ?? rec.note),
-    findings: rawFindings.filter(Boolean),
-  };
+function normalizeCheckOutcome(raw: unknown): CheckOutcome {
+  const val = asString(raw, "pending").toLowerCase();
+  if (
+    val === "passed" ||
+    val === "failed" ||
+    val === "running" ||
+    val === "skipped" ||
+    val === "pending"
+  ) {
+    return val;
+  }
+  if (val === "pass" || val === "ok" || val === "approved") return "passed";
+  if (val === "fail" || val === "error" || val === "rejected") return "failed";
+  return "pending";
 }
 
-function adaptGateRun(raw: unknown, idx: number): GateRun {
+function normalizeReviewOutcome(raw: unknown): ReviewOutcome {
+  const val = asString(raw, "pending").toLowerCase();
+  if (
+    val === "approved" ||
+    val === "changes_requested" ||
+    val === "running" ||
+    val === "pending"
+  ) {
+    return val;
+  }
+  if (val === "approve" || val === "pass" || val === "passed") return "approved";
+  if (val === "request_changes" || val === "rejected" || val === "fail" || val === "failed") {
+    return "changes_requested";
+  }
+  return "pending";
+}
+
+function adaptDaemonGateRun(
+  raw: unknown,
+  idx: number,
+  pipelineStages: string[],
+): GateRun {
   const rec = asRecord(raw);
   const rawStatus = asString(rec.status ?? rec.outcome, "pending").toLowerCase();
   const status: GateRun["status"] =
@@ -435,14 +600,53 @@ function adaptGateRun(raw: unknown, idx: number): GateRun {
           ? "failed"
           : "pending";
 
+  const stageIndex = typeof rec.stage_index === "number" ? rec.stage_index : undefined;
+  const stageFromPipeline =
+    stageIndex !== undefined && pipelineStages[stageIndex]
+      ? pipelineStages[stageIndex]!
+      : undefined;
+  const stage =
+    stageFromPipeline ??
+    asOptionalString(rec.stage) ??
+    (stageIndex !== undefined ? `stage ${stageIndex + 1}` : "gate");
+
+  const checks: GateCheckResult[] = [];
+  const reviews: GateReviewResult[] = [];
+
+  for (const [rIdx, rawResult] of asArray(rec.results).entries()) {
+    const res = asRecord(rawResult);
+    const kind = asString(res.kind).toLowerCase();
+    const itemId = asString(res.item_id, `item-${rIdx}`);
+    if (kind === "review") {
+      reviews.push({
+        id: itemId,
+        reviewer: asString(res.respondent, "Reviewer"),
+        outcome: normalizeReviewOutcome(res.outcome),
+        summary: asString(res.output ?? res.summary),
+        findings: Array.isArray(res.findings)
+          ? res.findings.map((f) => asString(f)).filter(Boolean)
+          : undefined,
+      });
+    } else {
+      checks.push({
+        id: itemId,
+        name: asString(res.name ?? res.item_id, `Check ${rIdx + 1}`),
+        command: asString(res.command ?? res.item_id),
+        outcome: normalizeCheckOutcome(res.outcome),
+        durationMs: typeof res.duration_ms === "number" ? res.duration_ms : undefined,
+        output: asOptionalString(res.output),
+      });
+    }
+  }
+
   return {
-    round: asNumber(rec.round ?? rec.attempt, idx + 1),
-    stage: asString(rec.stage ?? rec.stage_name, "verify"),
+    round: asNumber(rec.round, idx + 1),
+    stage,
     status,
-    startedAt: asString(rec.startedAt ?? rec.started_at, new Date(0).toISOString()),
-    finishedAt: asOptionalString(rec.finishedAt ?? rec.finished_at),
-    checks: asArray(rec.checks).map(adaptGateCheck),
-    reviews: asArray(rec.reviews).map(adaptGateReview),
+    startedAt: asIsoTimestamp(rec.started_at ?? rec.startedAt),
+    finishedAt: rec.finished_at !== undefined ? asIsoTimestamp(rec.finished_at) : undefined,
+    checks,
+    reviews,
   };
 }
 
@@ -451,87 +655,82 @@ function adaptEvent(raw: unknown, idx: number): FactoryEvent {
   return {
     id: asString(rec.id, `ev-${idx}`),
     type: asString(rec.type ?? rec.kind, "event"),
-    summary: asString(rec.summary ?? rec.body ?? rec.message),
-    taskKey: asOptionalString(rec.taskKey ?? rec.task_key),
-    projectId: asOptionalString(rec.projectId ?? rec.project_id),
+    summary: asString(rec.body ?? rec.summary ?? rec.message),
+    taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
+    projectId: asOptionalString(rec.project_id ?? rec.projectId),
     threadId: asOptionalString(rec.threadId ?? rec.thread_id),
-    createdAt: asString(rec.createdAt ?? rec.created_at, new Date(0).toISOString()),
-  };
-}
-
-function adaptDependency(raw: unknown): TaskDependency {
-  const rec = asRecord(raw);
-  return {
-    key: asString(rec.key),
-    title: asString(rec.title, asString(rec.key)),
-    phase: normalizePhase(rec.phase ?? rec.status),
-    relation: rec.relation === "blocks" ? "blocks" : "blocked_by",
+    createdAt: asIsoTimestamp(rec.created_at ?? rec.createdAt),
   };
 }
 
 export function adaptTaskDetail(raw: unknown): TaskDetail {
   const rec = asRecord(raw);
-  const nestedTask = rec.task && typeof rec.task === "object" ? asRecord(rec.task) : null;
-  const baseTask = adaptTask(nestedTask ?? rec);
+  const taskRec = asRecord(rec.task);
+  const baseTask = adaptTask(taskRec);
 
-  const pipelineVal = rec.pipeline ?? nestedTask?.pipeline;
-  const pipeline =
-    typeof pipelineVal === "string"
-      ? pipelineVal
-      : asOptionalString(asRecord(pipelineVal).name ?? asRecord(pipelineVal).id) ??
-        baseTask.pipeline;
+  const pipelineObj = rec.pipeline ? adaptPipeline(rec.pipeline) : undefined;
+  const pipeline = pipelineObj?.name || baseTask.pipeline;
+  const pipelineStages = pipelineObj?.stages ?? [];
 
-  const stageVal = rec.stage ?? nestedTask?.stage;
+  const stageVal = rec.stage;
   const stage =
     typeof stageVal === "string"
       ? stageVal
-      : asOptionalString(asRecord(stageVal).name ?? asRecord(stageVal).id) ?? baseTask.stage;
+      : asOptionalString(asRecord(stageVal).name) ?? baseTask.stage;
 
-  const rawCriteria =
-    rec.acceptanceCriteria ??
-    rec.acceptance_criteria ??
-    rec.criteria ??
-    nestedTask?.acceptanceCriteria ??
-    nestedTask?.acceptance_criteria ??
-    nestedTask?.criteria;
-
-  const rawRuns = rec.gateRuns ?? rec.gate_runs ?? rec.runs;
-  const rawCards = rec.openCards ?? rec.open_cards ?? rec.cards;
-  const rawThreads = rec.threads ?? rec.threadLinks ?? rec.thread_links;
-  const rawChildren = rec.children ?? nestedTask?.children;
-  const rawDeps = rec.dependencies ?? nestedTask?.dependencies;
-  const rawEvents = rec.recentEvents ?? rec.recent_events ?? rec.events;
-
-  const openCards = asArray(rawCards).map(adaptCard);
-  const threads = asArray(rawThreads).map(adaptThread);
+  const acceptanceCriteria = adaptProofsAndEvidence(
+    taskRec.proofs_json,
+    taskRec.evidence_json,
+  );
+  const dependencies = adaptDependenciesFromJson(taskRec.depends_on_json);
+  const gateRuns = asArray(rec.runs).map((run, idx) =>
+    adaptDaemonGateRun(run, idx, pipelineStages),
+  );
+  const openCards = asArray(rec.cards)
+    .map((c) => adaptCard(c, baseTask.projectId))
+    .filter((card) => !card.status || card.status === "open");
+  const threads = asArray(rec.threads).map(adaptThread);
+  const children = asArray(rec.children).map(adaptTask);
+  const recentEvents = asArray(rec.events).map(adaptEvent);
 
   return {
     ...baseTask,
+    source: "live",
     pipeline,
     stage,
-    openCardCount: openCards.length,
+    openCardCount: openCards.filter(isPersonHeldCard).length,
     activeThreadId: baseTask.activeThreadId ?? threads[0]?.id,
-    brief: asString(rec.brief ?? nestedTask?.brief ?? nestedTask?.request ?? rec.request),
-    request: asOptionalString(rec.request ?? nestedTask?.request),
-    acceptanceCriteria: asArray(rawCriteria).map(adaptCriterion),
-    gateRuns: asArray(rawRuns).map(adaptGateRun),
-    children: asArray(rawChildren).map(adaptTask),
-    dependencies: asArray(rawDeps).map(adaptDependency),
+    brief: asString(taskRec.brief ?? taskRec.request),
+    request: asOptionalString(taskRec.request),
+    acceptanceCriteria,
+    gateRuns,
+    children,
+    dependencies,
     openCards,
     threads,
-    recentEvents: asArray(rawEvents).map(adaptEvent),
+    recentEvents,
   };
 }
 
 export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry {
   const rec = asRecord(raw);
-  const rawKind = asString(rec.kind ?? rec.role, "assistant").toLowerCase();
-  const kind: TranscriptEntryKind =
-    rawKind === "user" || rawKind === "assistant" || rawKind === "tool" || rawKind === "system"
-      ? rawKind
-      : rawKind === "human"
-        ? "user"
-        : "assistant";
+  const rawRole = asString(rec.role ?? rec.kind, "assistant");
+  const lowered = rawRole.toLowerCase();
+  let kind: TranscriptEntryKind = "assistant";
+  if (lowered === "user" || lowered === "human") {
+    kind = "user";
+  } else if (
+    lowered === "toolresult" ||
+    lowered === "tool_result" ||
+    lowered === "tool" ||
+    lowered === "toolcall" ||
+    lowered === "tool_call"
+  ) {
+    kind = "tool";
+  } else if (lowered === "system") {
+    kind = "system";
+  }
+
   const rawStatus = asOptionalString(rec.status);
   const status =
     rawStatus === "running" || rawStatus === "done" || rawStatus === "error"
@@ -540,9 +739,12 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
 
   return {
     id: asString(rec.id, `entry-${idx}`),
-    timestamp: asString(rec.timestamp ?? rec.created_at ?? rec.createdAt, new Date(0).toISOString()),
+    timestamp: asIsoTimestamp(rec.timestamp ?? rec.created_at),
     kind,
-    author: asString(rec.author ?? rec.role, kind === "user" ? "You" : "Agent"),
+    author: asString(
+      rec.author,
+      kind === "user" ? "You" : kind === "tool" ? "Tool" : kind === "system" ? "Factory" : "Agent",
+    ),
     content: asString(rec.content ?? rec.text ?? rec.body),
     toolName: asOptionalString(rec.toolName ?? rec.tool_name),
     status,
@@ -557,18 +759,26 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
 
 export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): ThreadTranscript {
   const rec = asRecord(raw);
-  const rawMessages = rec.messages ?? rec.entries;
-  const live = asBoolean(rec.live, false);
+  const rawLive = rec.live;
+  const liveObj = rawLive && typeof rawLive === "object" ? asRecord(rawLive) : null;
+  const liveState = liveObj ? asOptionalString(liveObj.state) : undefined;
+  const live =
+    typeof rawLive === "boolean"
+      ? rawLive
+      : Boolean(liveObj && (!liveState || liveState.toLowerCase() !== "idle"));
+
+  const status = normalizeThreadStatus(liveState ?? rec.state ?? rec.status ?? (live ? "running" : "idle"));
 
   return {
-    threadId: asString(rec.threadId ?? rec.thread_id ?? rec.id, fallbackThreadId),
-    title: asString(rec.title, fallbackThreadId),
+    source: "live",
+    threadId: asString(rec.threadId ?? rec.id, fallbackThreadId),
+    title: asString(rec.targetLabel ?? rec.title, fallbackThreadId),
     role: asString(rec.role, "agent"),
     model: asString(rec.model, "unknown"),
-    status: normalizeThreadStatus(rec.status ?? (live ? "running" : "idle")),
-    taskKey: asOptionalString(rec.taskKey ?? rec.task_key),
+    status,
+    taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
     live,
-    entries: asArray(rawMessages).map(adaptTranscriptEntry),
+    entries: asArray(rec.messages).map(adaptTranscriptEntry),
   };
 }
 
@@ -614,20 +824,31 @@ export function formatOperationPayload(
     };
   }
 
-  if (name === "tell" || name === "steer" || name === "message") {
-    const p = payload as ThreadMessagePayload;
+  if (name === "tell") {
+    const p = payload as TellPayload;
     return {
-      ...(p.threadId ? { threadId: p.threadId } : {}),
-      ...(p.taskKey ? { key: p.taskKey } : {}),
-      message: p.message,
+      thread: p.threadId,
+      text: p.text,
+    };
+  }
+
+  if (name === "steer" || name === "message") {
+    const p = payload as SteerOrMessagePayload;
+    return {
+      key: p.taskKey,
+      text: p.text,
+      ...(p.threadId ? { thread: p.threadId } : {}),
     };
   }
 
   if (name === "swap-thread") {
     const p = payload as SwapThreadPayload;
     return {
-      key: p.taskKey,
-      threadId: p.threadId,
+      ...(p.taskKey ? { task: p.taskKey } : {}),
+      ...(p.threadId ? { thread: p.threadId } : {}),
+      provider: p.provider,
+      model: p.model,
+      reason: p.reason,
     };
   }
 
@@ -635,7 +856,7 @@ export function formatOperationPayload(
     const p = payload as TellPersonPayload;
     return {
       project: p.projectId,
-      message: p.message,
+      text: p.text,
       ...(p.taskKey ? { key: p.taskKey } : {}),
     };
   }
@@ -654,7 +875,7 @@ export function adaptOperationResponse(op: string, raw: unknown): OperationRespo
     result?.cardId ?? result?.card_id ?? result?.card ?? rec.cardId,
   );
   const threadId = asOptionalString(
-    result?.threadId ?? result?.thread_id ?? rec.threadId,
+    result?.threadId ?? result?.thread_id ?? result?.thread ?? rec.threadId,
   );
 
   return {
@@ -683,11 +904,11 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
         title: asOptionalString(ev.title),
         summary,
         body,
-        taskKey: asOptionalString(ev.taskKey ?? ev.task_key ?? ev.key),
-        projectId: asOptionalString(ev.projectId ?? ev.project_id ?? ev.project),
+        taskKey: asOptionalString(ev.task_key ?? ev.taskKey ?? ev.key),
+        projectId: asOptionalString(ev.project_id ?? ev.projectId ?? ev.project),
         threadId: asOptionalString(ev.threadId ?? ev.thread_id),
         cardId: asOptionalString(ev.cardId ?? ev.card_id),
-        createdAt: asString(ev.createdAt ?? ev.created_at, new Date().toISOString()),
+        createdAt: asIsoTimestamp(ev.created_at ?? ev.createdAt, new Date().toISOString()),
       },
     };
   }
@@ -699,8 +920,8 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
     return {
       type: "thread_update",
       threadId,
-      taskKey: asOptionalString(rec.taskKey ?? rec.task_key),
-      status: rec.status ? normalizeThreadStatus(rec.status) : undefined,
+      taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
+      status: rec.state || rec.status ? normalizeThreadStatus(rec.state ?? rec.status) : undefined,
       totalTokens:
         typeof rec.totalTokens === "number"
           ? rec.totalTokens
@@ -708,7 +929,7 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
             ? rec.total_tokens
             : undefined,
       entry: rawEntry ? adaptTranscriptEntry(rawEntry, 0) : undefined,
-      updatedAt: asString(rec.updatedAt ?? rec.updated_at, new Date().toISOString()),
+      updatedAt: asIsoTimestamp(rec.updated_at ?? rec.updatedAt, new Date().toISOString()),
     };
   }
 

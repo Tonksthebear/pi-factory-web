@@ -1,3 +1,5 @@
+export type DataSource = "live" | "demo";
+
 export type TaskKind = "task" | "ticket" | "goal";
 
 export type TaskPhase =
@@ -75,6 +77,7 @@ export interface CardItem {
   question: string;
   kind: "decision" | "approval" | "question" | "review";
   holder: CardHolder;
+  status?: string;
   options: CardOption[];
   threadId?: string;
   author?: string;
@@ -117,9 +120,12 @@ export interface PipelineSummary {
   name: string;
   description?: string;
   stages: string[];
+  builtin?: boolean;
+  defaultFor?: string[];
 }
 
 export interface BootstrapResponse {
+  source: DataSource;
   projects: ProjectSummary[];
   tasks: TaskSummary[];
   openCards: CardItem[];
@@ -182,6 +188,7 @@ export interface FactoryEvent {
 }
 
 export interface TaskDetail extends TaskSummary {
+  source: DataSource;
   brief: string;
   request?: string;
   acceptanceCriteria: AcceptanceCriterion[];
@@ -207,6 +214,7 @@ export interface TranscriptEntry {
 }
 
 export interface ThreadTranscript {
+  source: DataSource;
   threadId: string;
   title: string;
   role: string;
@@ -257,20 +265,28 @@ export interface TaskKeyPayload {
   reason?: string;
 }
 
-export interface ThreadMessagePayload {
+export interface TellPayload {
+  threadId: string;
+  text: string;
+}
+
+export interface SteerOrMessagePayload {
+  taskKey: string;
+  text: string;
   threadId?: string;
-  taskKey?: string;
-  message: string;
 }
 
 export interface SwapThreadPayload {
-  taskKey: string;
-  threadId: string;
+  taskKey?: string;
+  threadId?: string;
+  provider: string;
+  model: string;
+  reason: string;
 }
 
 export interface TellPersonPayload {
   projectId: string;
-  message: string;
+  text: string;
   taskKey?: string;
 }
 
@@ -279,7 +295,8 @@ export type OperationPayload =
   | CreateTicketPayload
   | DecidePayload
   | TaskKeyPayload
-  | ThreadMessagePayload
+  | TellPayload
+  | SteerOrMessagePayload
   | SwapThreadPayload
   | TellPersonPayload
   | Record<string, unknown>;

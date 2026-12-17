@@ -23,7 +23,7 @@ export function ThreadPane({
   onSendMessage,
 }: ThreadPaneProps) {
   const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>({});
-  const [sendingThreadId, setSendingThreadId] = useState<string | null>(null);
+  const [pendingThreads, setPendingThreads] = useState<Record<string, boolean>>({});
   const { data: transcript, isLoading } = useThreadTranscript(thread?.id ?? null);
 
   if (!thread) {
@@ -45,7 +45,7 @@ export function ThreadPane({
 
   const threadId = thread.id;
   const draft = draftsByThread[threadId] ?? "";
-  const sending = sendingThreadId === threadId;
+  const sending = Boolean(pendingThreads[threadId]);
 
   const setDraft = (value: string) => {
     setDraftsByThread((prev) => ({ ...prev, [threadId]: value }));
@@ -55,7 +55,7 @@ export function ThreadPane({
     e.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
-    setSendingThreadId(threadId);
+    setPendingThreads((prev) => ({ ...prev, [threadId]: true }));
     try {
       await onSendMessage(threadId, trimmed);
       setDraftsByThread((prev) => {
@@ -65,7 +65,12 @@ export function ThreadPane({
     } catch {
       // Keep the draft intact when delivery fails
     } finally {
-      setSendingThreadId((prev) => (prev === threadId ? null : prev));
+      setPendingThreads((prev) => {
+        if (!prev[threadId]) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
     }
   };
 

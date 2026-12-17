@@ -5,7 +5,7 @@ import {
   IconSun,
   IconTicket,
 } from "@tabler/icons-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { toast } from "sonner";
 import {
@@ -77,11 +77,7 @@ export function Workspace() {
     if (frame.type !== "event") return;
     const description = frame.event.body ?? frame.event.summary;
     const kind = frame.event.kind;
-    if (kind === "card" || kind === "card_opened") {
-      toast.info(frame.event.title ?? "New card needs you", {
-        description,
-      });
-    } else if (kind === "merged" || kind === "task_merged") {
+    if (kind === "merged" || kind === "task_merged") {
       toast.success(frame.event.title ?? "Task merged", {
         description,
       });
@@ -94,12 +90,32 @@ export function Workspace() {
 
   const { connectionState, offlineFallback } = useFactoryRealtime(selectedThreadId, handleWsFrame);
 
+  const dataSource = data?.source;
   const projects = data?.projects ?? [];
   const allTasks = data?.tasks ?? [];
   const allCards = data?.openCards ?? [];
   const allNotes = data?.delegateNotes ?? [];
   const allThreads = data?.threads ?? [];
   const pipelines = data?.pipelines ?? [];
+
+  const seenCardsRef = useRef<{ source: string; ids: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!data) return;
+    const personCards = data.openCards.filter(isPersonHeldCard);
+    const currentIds = new Set(personCards.map((c) => c.id));
+    if (!seenCardsRef.current || seenCardsRef.current.source !== data.source) {
+      seenCardsRef.current = { source: data.source, ids: currentIds };
+      return;
+    }
+    for (const card of personCards) {
+      if (!seenCardsRef.current.ids.has(card.id)) {
+        toast.info("New card needs you", {
+          description: card.title,
+        });
+      }
+    }
+    seenCardsRef.current = { source: data.source, ids: currentIds };
+  }, [data]);
 
   const filteredTasks = useMemo(
     () => (selectedProjectId ? allTasks.filter((t) => t.projectId === selectedProjectId) : allTasks),
@@ -174,6 +190,7 @@ export function Workspace() {
         const res = await opMutation.mutateAsync({
           name: "decide",
           payload: { cardId: card.id, optionId },
+          source: dataSource,
         });
         toast.success(res.message ?? "Decision recorded");
       } catch (err) {
@@ -182,29 +199,29 @@ export function Workspace() {
         setBusyCardId(null);
       }
     },
-    [opMutation],
+    [dataSource, opMutation],
   );
 
   const handleTogglePause = useCallback(
     async (taskKey: string, paused: boolean) => {
       try {
         const op = paused ? "resume" : "pause";
-        await opMutation.mutateAsync({ name: op, payload: { taskKey } });
+        await opMutation.mutateAsync({ name: op, payload: { taskKey }, source: dataSource });
         toast.success(paused ? `Resumed ${taskKey}` : `Paused ${taskKey}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Action failed");
       }
     },
-    [opMutation],
+    [dataSource, opMutation],
   );
 
   const handleSendMessage = useCallback(
-    async (threadId: string, message: string) => {
-      const targetThread = allThreads.find((th) => th.id === threadId);
+    async (threadId: string, text: string) => {
       try {
         await opMutation.mutateAsync({
           name: "tell",
-          payload: { threadId, taskKey: targetThread?.taskKey, message },
+          payload: { threadId, text },
+          source: dataSource,
         });
         toast.success("Message sent");
       } catch (err) {
@@ -212,7 +229,7 @@ export function Workspace() {
         throw err;
       }
     },
-    [allThreads, opMutation],
+    [dataSource, opMutation],
   );
 
   const handleCreateTask = useCallback(
@@ -227,6 +244,7 @@ export function Workspace() {
         const res = await opMutation.mutateAsync({
           name: "create-task",
           payload: input,
+          source: dataSource,
         });
         toast.success(res.taskKey ? `Created task ${res.taskKey}` : "Task created");
         if (res.taskKey) {
@@ -237,7 +255,7 @@ export function Workspace() {
         throw err;
       }
     },
-    [opMutation],
+    [dataSource, opMutation],
   );
 
   const handleCreateTicket = useCallback(
@@ -246,6 +264,7 @@ export function Workspace() {
         const res = await opMutation.mutateAsync({
           name: "create-ticket",
           payload: input,
+          source: dataSource,
         });
         toast.success(res.taskKey ? `Created ticket ${res.taskKey}` : "Ticket created");
         if (res.taskKey) {
@@ -256,7 +275,7 @@ export function Workspace() {
         throw err;
       }
     },
-    [opMutation],
+    [dataSource, opMutation],
   );
 
   const heroHeading =

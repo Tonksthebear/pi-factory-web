@@ -41,7 +41,7 @@ export function CreateItemDialog({
   const [projectId, setProjectId] = useState(defaultProjectId ?? projects[0]?.id ?? "");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
-  const [pipeline, setPipeline] = useState(pipelines[0]?.id ?? "standard");
+  const [pipeline, setPipeline] = useState(pipelines[0]?.id ?? "");
   const [parentKey, setParentKey] = useState("");
   const prevModeRef = useRef<CreateDialogMode>(null);
 
@@ -50,7 +50,7 @@ export function CreateItemDialog({
       setProjectId(defaultProjectId ?? projects[0]?.id ?? "");
       setTitle("");
       setBody("");
-      setPipeline(pipelines[0]?.id ?? "standard");
+      setPipeline(pipelines[0]?.id ?? "");
       setParentKey("");
     }
     prevModeRef.current = mode;
@@ -78,7 +78,7 @@ export function CreateItemDialog({
         projectId,
         title: title.trim(),
         brief: body.trim(),
-        pipeline,
+        pipeline: pipeline || undefined,
         parentKey: parentKey || undefined,
       });
     } else {

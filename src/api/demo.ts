@@ -15,7 +15,8 @@ import {
   type TaskDetail,
   type TaskKeyPayload,
   type TaskSummary,
-  type ThreadMessagePayload,
+  type TellPayload,
+  type SteerOrMessagePayload,
   type ThreadSummary,
   type ThreadTranscript,
 } from "./types";
@@ -27,7 +28,10 @@ interface DemoState {
   delegateNotes: DelegateNote[];
   threads: ThreadSummary[];
   pipelines: PipelineSummary[];
-  taskDetails: Record<string, Omit<TaskDetail, keyof TaskSummary | "children" | "openCards" | "threads">>;
+  taskDetails: Record<
+    string,
+    Omit<TaskDetail, keyof TaskSummary | "source" | "children" | "openCards" | "threads">
+  >;
   transcripts: Record<string, ThreadTranscript>;
   nextTaskNumber: Record<string, number>;
   version: string;
@@ -632,6 +636,7 @@ function createInitialDemoState(): DemoState {
       model: "claude-sonnet-4",
       status: "waiting",
       taskKey: "ACME-12",
+      source: "demo",
       live: true,
       entries: [
         {
@@ -675,6 +680,7 @@ function createInitialDemoState(): DemoState {
       model: "gemini-2.5-pro",
       status: "running",
       taskKey: "NSTAR-2",
+      source: "demo",
       live: true,
       entries: [
         {
@@ -701,6 +707,7 @@ function createInitialDemoState(): DemoState {
       model: "gpt-5",
       status: "idle",
       taskKey: "ACME-12",
+      source: "demo",
       live: false,
       entries: [
         {
@@ -719,6 +726,7 @@ function createInitialDemoState(): DemoState {
       role: "delegate",
       model: "claude-sonnet-4",
       status: "idle",
+      source: "demo",
       live: false,
       entries: [
         {
@@ -780,6 +788,7 @@ export class DemoFactoryStore {
     });
 
     return {
+      source: "demo",
       projects,
       tasks: this.state.tasks.map((t) => ({
         ...t,
@@ -813,7 +822,8 @@ export class DemoFactoryStore {
 
     return {
       ...task,
-      openCardCount: openCards.length,
+      source: "demo",
+      openCardCount: openCards.filter(isPersonHeldCard).length,
       ...extra,
       children,
       openCards,
@@ -834,6 +844,7 @@ export class DemoFactoryStore {
       throw new Error(`Thread not found: ${id}`);
     }
     return {
+      source: "demo",
       threadId: thread.id,
       title: thread.title,
       role: thread.role,
@@ -1008,7 +1019,9 @@ export class DemoFactoryStore {
     }
 
     if (name === "tell" || name === "steer") {
-      const { threadId, message } = payload as ThreadMessagePayload;
+      const p = payload as TellPayload & Partial<SteerOrMessagePayload>;
+      const threadId = p.threadId;
+      const text = p.text;
       if (!threadId || !this.state.transcripts[threadId]) {
         return { ok: false, op: name, threadId, message: "Thread not found" };
       }
@@ -1020,12 +1033,12 @@ export class DemoFactoryStore {
           timestamp: now,
           kind: "user",
           author: "You",
-          content: message,
+          content: text,
         },
       ];
       this.state.threads = this.state.threads.map((th) =>
         th.id === threadId
-          ? { ...th, updatedAt: now, lastMessagePreview: message }
+          ? { ...th, updatedAt: now, lastMessagePreview: text }
           : th,
       );
       return {

@@ -22,6 +22,7 @@ import {
 import type {
   BootstrapResponse,
   ConnectionState,
+  DataSource,
   FactoryOperationName,
   OperationPayload,
   OperationResponse,
@@ -32,9 +33,12 @@ import type {
 
 export const factoryQueryKeys = {
   all: ["factory"] as const,
-  bootstrap: () => [...factoryQueryKeys.all, "bootstrap"] as const,
-  taskDetail: (taskKey: string) => [...factoryQueryKeys.all, "task", taskKey] as const,
-  threadTranscript: (threadId: string) => [...factoryQueryKeys.all, "thread", threadId] as const,
+  source: (source: DataSource) => [...factoryQueryKeys.all, source] as const,
+  bootstrap: (source: DataSource) => [...factoryQueryKeys.all, source, "bootstrap"] as const,
+  taskDetail: (source: DataSource, taskKey: string) =>
+    [...factoryQueryKeys.all, source, "task", taskKey] as const,
+  threadTranscript: (source: DataSource, threadId: string) =>
+    [...factoryQueryKeys.all, source, "thread", threadId] as const,
 };
 
 const FactoryClientContext = createContext<FactoryClient>(defaultFactoryClient);
@@ -53,10 +57,25 @@ export function useFactoryClient(): FactoryClient {
   return useContext(FactoryClientContext);
 }
 
+export function useDataSource(): DataSource {
+  const client = useFactoryClient();
+  const [source, setSource] = useState<DataSource>(() => client.getDataSource());
+
+  useEffect(() => {
+    setSource(client.getDataSource());
+    return client.onOfflineFallbackChange(() => {
+      setSource(client.getDataSource());
+    });
+  }, [client]);
+
+  return source;
+}
+
 export function useBootstrap(): UseQueryResult<BootstrapResponse, Error> {
   const client = useFactoryClient();
+  const source = useDataSource();
   return useQuery({
-    queryKey: factoryQueryKeys.bootstrap(),
+    queryKey: factoryQueryKeys.bootstrap(source),
     queryFn: () => client.getBootstrap(),
     staleTime: 10_000,
   });
@@ -64,8 +83,9 @@ export function useBootstrap(): UseQueryResult<BootstrapResponse, Error> {
 
 export function useTaskDetail(taskKey: string | null): UseQueryResult<TaskDetail, Error> {
   const client = useFactoryClient();
+  const source = useDataSource();
   return useQuery({
-    queryKey: factoryQueryKeys.taskDetail(taskKey ?? ""),
+    queryKey: factoryQueryKeys.taskDetail(source, taskKey ?? ""),
     queryFn: () => client.getTaskDetail(taskKey!),
     enabled: Boolean(taskKey),
     staleTime: 5_000,
@@ -76,8 +96,9 @@ export function useThreadTranscript(
   threadId: string | null,
 ): UseQueryResult<ThreadTranscript, Error> {
   const client = useFactoryClient();
+  const source = useDataSource();
   return useQuery({
-    queryKey: factoryQueryKeys.threadTranscript(threadId ?? ""),
+    queryKey: factoryQueryKeys.threadTranscript(source, threadId ?? ""),
     queryFn: () => client.getThreadTranscript(threadId!),
     enabled: Boolean(threadId),
     staleTime: 3_000,
@@ -87,6 +108,7 @@ export function useThreadTranscript(
 export interface OperationVariables {
   name: FactoryOperationName;
   payload: OperationPayload;
+  source?: DataSource;
 }
 
 export function useOperationMutation(): UseMutationResult<
@@ -98,9 +120,10 @@ export function useOperationMutation(): UseMutationResult<
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ name, payload }) => client.runOperation(name, payload),
+    mutationFn: ({ name, payload, source }) => client.runOperation(name, payload, source),
     onSuccess: (result, variables) => {
-      void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap() });
+      const targetSource = variables.source ?? client.getDataSource();
+      void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap(targetSource) });
 
       const payloadRecord = variables.payload as Record<string, unknown>;
       const taskKey =
@@ -108,7 +131,9 @@ export function useOperationMutation(): UseMutationResult<
         (typeof payloadRecord.taskKey === "string" ? payloadRecord.taskKey : undefined) ??
         (typeof payloadRecord.key === "string" ? payloadRecord.key : undefined);
       if (taskKey) {
-        void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.taskDetail(taskKey) });
+        void queryClient.invalidateQueries({
+          queryKey: factoryQueryKeys.taskDetail(targetSource, taskKey),
+        });
       }
 
       const threadId =
@@ -116,7 +141,7 @@ export function useOperationMutation(): UseMutationResult<
         (typeof payloadRecord.threadId === "string" ? payloadRecord.threadId : undefined);
       if (threadId) {
         void queryClient.invalidateQueries({
-          queryKey: factoryQueryKeys.threadTranscript(threadId),
+          queryKey: factoryQueryKeys.threadTranscript(targetSource, threadId),
         });
       }
     },
@@ -171,25 +196,25 @@ export function useFactoryRealtime(
       },
       onFrame: (frame) => {
         if (frame.type === "event") {
-          void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap() });
+          void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap("live") });
           if (frame.event.taskKey) {
             void queryClient.invalidateQueries({
-              queryKey: factoryQueryKeys.taskDetail(frame.event.taskKey),
+              queryKey: factoryQueryKeys.taskDetail("live", frame.event.taskKey),
             });
           }
           if (frame.event.threadId) {
             void queryClient.invalidateQueries({
-              queryKey: factoryQueryKeys.threadTranscript(frame.event.threadId),
+              queryKey: factoryQueryKeys.threadTranscript("live", frame.event.threadId),
             });
           }
         } else if (frame.type === "thread_update") {
           void queryClient.invalidateQueries({
-            queryKey: factoryQueryKeys.threadTranscript(frame.threadId),
+            queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
           });
-          void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap() });
+          void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap("live") });
           if (frame.taskKey) {
             void queryClient.invalidateQueries({
-              queryKey: factoryQueryKeys.taskDetail(frame.taskKey),
+              queryKey: factoryQueryKeys.taskDetail("live", frame.taskKey),
             });
           }
         }

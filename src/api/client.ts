@@ -10,6 +10,7 @@ import { DemoFactoryStore } from "./demo";
 import type {
   BootstrapResponse,
   ConnectionState,
+  DataSource,
   FactoryOperationName,
   OperationPayload,
   OperationResponse,
@@ -93,6 +94,10 @@ export class FactoryClient {
 
   isDemoMode(): boolean {
     return this.explicitDemoMode || this.offlineFallback;
+  }
+
+  getDataSource(): DataSource {
+    return this.isDemoMode() ? "demo" : "live";
   }
 
   private setOfflineFallback(enabled: boolean): void {
@@ -201,8 +206,17 @@ export class FactoryClient {
   async runOperation(
     name: FactoryOperationName,
     payload: OperationPayload,
+    expectedSource?: DataSource,
   ): Promise<OperationResponse> {
-    if (this.isDemoMode()) {
+    const currentSource = this.getDataSource();
+    if (expectedSource && expectedSource !== currentSource) {
+      throw new FactoryApiError(
+        `Workspace switched from ${expectedSource} to ${currentSource}; refresh before retrying`,
+        409,
+      );
+    }
+
+    if (currentSource === "demo") {
       const demoRes = this.demoStore.runOperation(name, payload);
       if (!demoRes.ok) {
         throw new FactoryApiError(demoRes.message ?? `Operation ${name} failed`, 400);
@@ -290,10 +304,9 @@ export class FactoryClient {
       attempt += 1;
       updateState("reconnecting");
       reconnectTimer = setTimeout(() => {
+        if (closed) return;
         reconnectTimer = null;
-        if (!closed) {
-          connect();
-        }
+        connect();
       }, delay);
     };
 
@@ -339,12 +352,12 @@ export class FactoryClient {
       };
 
       socket.onclose = () => {
-        socket = null;
-        socketOpen = false;
         if (closed) {
           updateState("disconnected");
           return;
         }
+        socket = null;
+        socketOpen = false;
         scheduleReconnect();
       };
     };
