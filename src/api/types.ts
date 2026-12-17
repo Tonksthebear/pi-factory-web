@@ -1,0 +1,327 @@
+export type TaskKind = "task" | "ticket" | "goal";
+
+export type TaskPhase =
+  | "queued"
+  | "active"
+  | "running"
+  | "review"
+  | "blocked"
+  | "paused"
+  | "done"
+  | "cancelled";
+
+export type DelegateStatus = "active" | "idle" | "waiting" | "paused";
+
+export type ThreadStatus = "running" | "idle" | "waiting" | "error" | "completed";
+
+export type CriterionStatus = "pending" | "in_progress" | "passed" | "failed";
+
+export type CheckOutcome = "passed" | "failed" | "running" | "pending" | "skipped";
+
+export type ReviewOutcome = "approved" | "changes_requested" | "pending" | "running";
+
+export interface DelegateInfo {
+  name: string;
+  status: DelegateStatus;
+  startedAt?: string;
+  elapsedSeconds: number;
+  currentFocus?: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  description?: string;
+  delegate?: DelegateInfo;
+  activeTaskCount: number;
+  openCardCount: number;
+}
+
+export interface TaskSummary {
+  key: string;
+  projectId: string;
+  title: string;
+  kind: TaskKind;
+  phase: TaskPhase;
+  stage?: string;
+  pipeline?: string;
+  paused: boolean;
+  parentKey?: string;
+  childKeys?: string[];
+  openCardCount: number;
+  activeThreadId?: string;
+  branch?: string;
+  priority?: "low" | "normal" | "high" | "urgent";
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface CardOption {
+  id: string;
+  label: string;
+  detail?: string;
+  suggested?: boolean;
+}
+
+export interface CardItem {
+  id: string;
+  taskKey?: string;
+  projectId: string;
+  title: string;
+  summary: string;
+  question: string;
+  kind: "decision" | "approval" | "question" | "review";
+  options: CardOption[];
+  threadId?: string;
+  author?: string;
+  createdAt: string;
+}
+
+export interface DelegateNote {
+  id: string;
+  projectId: string;
+  projectName: string;
+  delegateName: string;
+  message: string;
+  taskKey?: string;
+  createdAt: string;
+}
+
+export interface ThreadSummary {
+  id: string;
+  projectId: string;
+  taskKey?: string;
+  title: string;
+  role: string;
+  model: string;
+  status: ThreadStatus;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  startedAt: string;
+  updatedAt: string;
+  lastMessagePreview?: string;
+}
+
+export interface PipelineSummary {
+  id: string;
+  name: string;
+  description?: string;
+  stages: string[];
+}
+
+export interface BootstrapResponse {
+  projects: ProjectSummary[];
+  tasks: TaskSummary[];
+  openCards: CardItem[];
+  delegateNotes: DelegateNote[];
+  threads: ThreadSummary[];
+  pipelines: PipelineSummary[];
+  version: string;
+}
+
+export interface AcceptanceCriterion {
+  number: number;
+  text: string;
+  status: CriterionStatus;
+  result?: string;
+  evidence?: string;
+}
+
+export interface GateCheckResult {
+  id: string;
+  name: string;
+  command: string;
+  outcome: CheckOutcome;
+  durationMs?: number;
+  output?: string;
+}
+
+export interface GateReviewResult {
+  id: string;
+  reviewer: string;
+  outcome: ReviewOutcome;
+  summary: string;
+  findings?: string[];
+}
+
+export interface GateRun {
+  round: number;
+  stage: string;
+  status: "passed" | "failed" | "running" | "pending";
+  startedAt: string;
+  finishedAt?: string;
+  checks: GateCheckResult[];
+  reviews: GateReviewResult[];
+}
+
+export interface TaskDependency {
+  key: string;
+  title: string;
+  phase: TaskPhase;
+  relation: "blocks" | "blocked_by";
+}
+
+export interface FactoryEvent {
+  id: string;
+  type: string;
+  summary: string;
+  taskKey?: string;
+  projectId?: string;
+  threadId?: string;
+  createdAt: string;
+}
+
+export interface TaskDetail extends TaskSummary {
+  brief: string;
+  request?: string;
+  acceptanceCriteria: AcceptanceCriterion[];
+  gateRuns: GateRun[];
+  children: TaskSummary[];
+  dependencies: TaskDependency[];
+  openCards: CardItem[];
+  threads: ThreadSummary[];
+  recentEvents: FactoryEvent[];
+}
+
+export type TranscriptEntryKind = "user" | "assistant" | "tool" | "system";
+
+export interface TranscriptEntry {
+  id: string;
+  timestamp: string;
+  kind: TranscriptEntryKind;
+  author: string;
+  content: string;
+  toolName?: string;
+  status?: "running" | "done" | "error";
+  tokenCount?: number;
+}
+
+export interface ThreadTranscript {
+  threadId: string;
+  title: string;
+  role: string;
+  model: string;
+  status: ThreadStatus;
+  taskKey?: string;
+  entries: TranscriptEntry[];
+}
+
+export type FactoryOperationName =
+  | "create-task"
+  | "create-ticket"
+  | "decide"
+  | "pause"
+  | "resume"
+  | "steer"
+  | "message"
+  | "tell"
+  | "swap-thread"
+  | "cancel"
+  | "tell-person"
+  | (string & {});
+
+export interface CreateTaskPayload {
+  projectId: string;
+  title: string;
+  brief: string;
+  pipeline?: string;
+  parentKey?: string;
+  kind?: TaskKind;
+}
+
+export interface CreateTicketPayload {
+  projectId: string;
+  title: string;
+  request: string;
+}
+
+export interface DecidePayload {
+  cardId: string;
+  optionId: string;
+  note?: string;
+}
+
+export interface TaskKeyPayload {
+  taskKey: string;
+  reason?: string;
+}
+
+export interface ThreadMessagePayload {
+  threadId?: string;
+  taskKey?: string;
+  message: string;
+}
+
+export interface SwapThreadPayload {
+  taskKey: string;
+  threadId: string;
+}
+
+export interface TellPersonPayload {
+  projectId: string;
+  message: string;
+  taskKey?: string;
+}
+
+export type OperationPayload =
+  | CreateTaskPayload
+  | CreateTicketPayload
+  | DecidePayload
+  | TaskKeyPayload
+  | ThreadMessagePayload
+  | SwapThreadPayload
+  | TellPersonPayload
+  | Record<string, unknown>;
+
+export interface OperationResponse {
+  ok: boolean;
+  op: string;
+  taskKey?: string;
+  cardId?: string;
+  threadId?: string;
+  message?: string;
+}
+
+export interface WsEventFrame {
+  type: "event";
+  event: {
+    id: string;
+    kind:
+      | "card_opened"
+      | "card_answered"
+      | "task_created"
+      | "task_updated"
+      | "task_merged"
+      | "delegate_note"
+      | "gate_updated"
+      | (string & {});
+    title?: string;
+    summary: string;
+    taskKey?: string;
+    projectId?: string;
+    threadId?: string;
+    cardId?: string;
+    createdAt: string;
+  };
+}
+
+export interface WsThreadUpdateFrame {
+  type: "thread_update";
+  threadId: string;
+  taskKey?: string;
+  status?: ThreadStatus;
+  totalTokens?: number;
+  entry?: TranscriptEntry;
+  updatedAt: string;
+}
+
+export type WsFrame = WsEventFrame | WsThreadUpdateFrame;
+
+export type ConnectionState =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "demo";
