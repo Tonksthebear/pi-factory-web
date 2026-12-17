@@ -309,7 +309,8 @@ function applyUpdateToTranscript(
 
   return {
     ...prev,
-    status: frame.status ?? prev.status,
+    status: frame.retired ? "completed" : (frame.status ?? prev.status),
+    retired: frame.retired !== undefined ? frame.retired : prev.retired,
     live: frame.live !== undefined ? frame.live : prev.live,
     liveState: nextLiveState,
     activeTool: nextActiveTool,
@@ -383,7 +384,8 @@ export function applyThreadUpdateToCache(
           if (th.id !== frame.threadId) return th;
           return {
             ...th,
-            status: frame.status ?? th.status,
+            status: frame.retired ? "completed" : (frame.status ?? th.status),
+            retired: frame.retired !== undefined ? frame.retired : th.retired,
             inputTokens: frame.usage?.input ?? th.inputTokens,
             outputTokens: frame.usage?.output ?? th.outputTokens,
             totalTokens: frame.usage?.total ?? frame.totalTokens ?? th.totalTokens,

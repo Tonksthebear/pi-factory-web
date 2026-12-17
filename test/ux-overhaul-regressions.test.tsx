@@ -428,7 +428,7 @@ describe("PFW-3 reviewer regression checks", () => {
     };
 
     const onSelect = vi.fn();
-    render(
+    const { container } = render(
       <DependencyGraph
         goals={[
           { goal: goalA, children: [childA] },
@@ -441,14 +441,16 @@ describe("PFW-3 reviewer regression checks", () => {
       />,
     );
 
-    // Standalone dependency connector between S-1 and S-2
-    expect(screen.getByLabelText("Dependency connector from S-1 to S-2")).toBeInTheDocument();
+    // Goal trunks connect directly to their root child nodes via SVG paths
+    expect(container.querySelector('svg path[data-goal-edge="G-1->T-1"]')).not.toBeNull();
+    expect(container.querySelector('svg path[data-goal-edge="G-2->T-2"]')).not.toBeNull();
 
-    // Cross-goal dependency connector between T-1 and T-2
-    const crossSection = screen.getByRole("region", { name: "Cross-goal dependencies" });
+    // Standalone and cross-goal dependency SVG connectors join actual nodes with zero duplicate buttons
+    expect(container.querySelector('svg path[data-dependency-edge="S-1->S-2"]')).not.toBeNull();
     expect(
-      within(crossSection).getByLabelText("Dependency connector from T-1 to T-2"),
-    ).toBeInTheDocument();
+      container.querySelector('svg path[data-dependency-edge="T-1->T-2"][data-cross-group="true"]'),
+    ).not.toBeNull();
+    expect(screen.getAllByRole("button")).toHaveLength(6);
   });
 
   it("draws exact pairwise edges without connecting independent same-layer tasks and preserves layer-skipping edges", () => {
@@ -751,5 +753,219 @@ describe("PFW-3 reviewer regression checks", () => {
     expect(await within(mobileConsole).findByText(/Transcript is read-only/i)).toBeInTheDocument();
     expect(within(mobileConsole).queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
     expect(mobileConsole.contains(document.activeElement)).toBe(true);
+  });
+
+  it("recognizes daemon retired field and state:'retired' in TaskDashboard and ThreadConsole without stealing focus elsewhere", async () => {
+    setViewportDesktop(true);
+    let transcriptRetired = false;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/bootstrap")) {
+        return new Response(
+          JSON.stringify({
+            version: "2.0.0",
+            projects: [{ id: "proj-acme", name: "acme-api", key_prefix: "ACME" }],
+            tasks: [
+              {
+                key: "ACME-40",
+                project_id: "proj-acme",
+                title: "Daemon retired contract",
+                phase: "gating",
+                stage: "Verify",
+                paused: false,
+                created_at: 1765983600000,
+                updated_at: 1765994400000,
+              },
+            ],
+            openCards: [],
+            delegateNotes: [],
+            threads: [
+              {
+                threadId: "thr-retired-agent",
+                project_id: "proj-acme",
+                task_key: "ACME-40",
+                targetLabel: "ACME-40 Retired Reviewer",
+                role: "reviewer",
+                model: "gpt-5",
+                state: "retired",
+                tokens: 800,
+              },
+              {
+                threadId: "thr-active-builder",
+                project_id: "proj-acme",
+                task_key: "ACME-40",
+                targetLabel: "ACME-40 Builder",
+                role: "builder",
+                model: "claude-sonnet-4",
+                state: "running",
+                tokens: 1500,
+              },
+            ],
+            pipelines: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/tasks/ACME-40")) {
+        return new Response(
+          JSON.stringify({
+            task: {
+              key: "ACME-40",
+              project_id: "proj-acme",
+              title: "Daemon retired contract",
+              phase: "gating",
+              stage: "Verify",
+              paused: false,
+              brief: "Verify retired field and ended_at: null.",
+              created_at: 1765983600000,
+              updated_at: 1765994400000,
+            },
+            runs: [
+              {
+                round: 1,
+                stage: "Verify",
+                status: "failed",
+                created_at: 1765990000000,
+                ended_at: 1765990600000,
+                results: [{ kind: "check", item_id: "c1", outcome: "failed" }],
+              },
+              {
+                round: 2,
+                stage: "Verify",
+                status: "running",
+                created_at: 1765994000000,
+                ended_at: null,
+                results: [],
+              },
+            ],
+            cards: [],
+            threads: [
+              {
+                thread_id: "thr-retired-agent",
+                kind: "reviewer",
+                retired: true,
+                status: { state: "idle", model: "gpt-5" },
+                usage: { input: 500, output: 300, total: 800 },
+              },
+              {
+                thread_id: "thr-active-builder",
+                kind: "builder",
+                retired: false,
+                status: { state: "running", model: "claude-sonnet-4" },
+                usage: { input: 1000, output: 500, total: 1500 },
+              },
+            ],
+            children: [],
+            recentEvents: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/threads/thr-retired-agent/transcript")) {
+        return new Response(
+          JSON.stringify({
+            threadId: "thr-retired-agent",
+            targetLabel: "ACME-40 Retired Reviewer",
+            role: "reviewer",
+            model: "gpt-5",
+            retired: true,
+            live: { state: "idle" },
+            messages: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/threads/thr-active-builder/transcript")) {
+        return new Response(
+          JSON.stringify({
+            threadId: "thr-active-builder",
+            targetLabel: "ACME-40 Builder",
+            role: "builder",
+            model: "claude-sonnet-4",
+            retired: transcriptRetired,
+            live: { state: transcriptRetired ? "idle" : "running" },
+            messages: [],
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response("Not found", { status: 404 });
+    };
+
+    const client = new FactoryClient({
+      baseUrl: "http://127.0.0.1:4310",
+      demo: false,
+      allowDemoFallback: false,
+      fetchImpl: fetchMock,
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(<App client={client} queryClient={queryClient} />);
+    await screen.findByRole("heading", { name: "Nothing needs you" });
+
+    const sidebar = screen.getByRole("complementary", { name: "Projects and goals" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /ACME-40/ }));
+
+    const dashboard = await screen.findByRole("article", { name: "Task ACME-40" });
+
+    // Unfinished round 2 (ended_at: null, no results yet) wins over round 1 failure -> Checks is active, not failed
+    const stepper = within(dashboard).getByRole("list", { name: "Pipeline stages" });
+    const checksChip = within(stepper).getByText("Checks").closest("[data-stage-status]");
+    expect(checksChip).toHaveAttribute("data-stage-status", "active");
+
+    // Daemon retired:true + state:"retired" renders Read-only on the pill and disables Send in console
+    const agentsBar = within(dashboard).getByRole("region", { name: "Task agents" });
+    const reviewerBtn = within(agentsBar).getByRole("button", { name: /Reviewer/ });
+    expect(within(reviewerBtn).getByText("Retired")).toBeInTheDocument();
+    expect(within(reviewerBtn).getByText("Read-only")).toBeInTheDocument();
+
+    fireEvent.click(reviewerBtn);
+    const retiredConsole = await screen.findByRole("complementary", {
+      name: /Thread ACME-40 Retired Reviewer/i,
+    });
+    expect(within(retiredConsole).getByText(/Transcript is read-only/i)).toBeInTheDocument();
+    expect(within(retiredConsole).queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+
+    // Open active builder, move focus to Home button, then retire transcript -> focus must NOT be stolen from Home
+    fireEvent.click(within(agentsBar).getByRole("button", { name: /Builder/ }));
+    await screen.findByLabelText("Send message to thread");
+    const homeButton = within(sidebar).getByRole("button", { name: /Home/ });
+    homeButton.focus();
+    expect(document.activeElement).toBe(homeButton);
+
+    transcriptRetired = true;
+    await queryClient.invalidateQueries();
+    expect(await screen.findByText(/Transcript is read-only/i)).toBeInTheDocument();
+    expect(document.activeElement).toBe(homeButton);
+  });
+
+  it("preserves underlying Review stage in PipelineStepper when a task is paused", () => {
+    const pausedInReview = makeDetail({
+      phase: "paused",
+      stage: "Review",
+      paused: true,
+      gateRuns: [
+        {
+          round: 1,
+          stage: "Review",
+          status: "running",
+          startedAt: "2026-12-17T18:10:00.000Z",
+          checks: [{ id: "c1", name: "Tests", command: "npm test", outcome: "passed" }],
+          reviews: [{ id: "r1", reviewer: "Reviewer", outcome: "running", summary: "In progress" }],
+        },
+      ],
+    });
+    expect(resolveTaskVisualState(pausedInReview)).toBe("paused");
+    expect(computePipelineSteps(pausedInReview).map((s) => s.status)).toEqual([
+      "passed",
+      "passed",
+      "passed",
+      "active",
+      "upcoming",
+    ]);
   });
 });

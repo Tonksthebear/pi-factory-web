@@ -110,6 +110,7 @@ export interface ThreadSummary {
   role: string;
   model: string;
   status: ThreadStatus;
+  retired?: boolean;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -264,6 +265,7 @@ export interface ThreadTranscript {
   role: string;
   model: string;
   status: ThreadStatus;
+  retired?: boolean;
   taskKey?: string;
   live: boolean;
   liveState?: ThreadLiveState;
@@ -412,6 +414,7 @@ export interface WsThreadUpdateFrame {
   threadId: string;
   taskKey?: string;
   status?: ThreadStatus;
+  retired?: boolean;
   live?: boolean;
   liveState?: ThreadLiveState;
   activeTool?: string;

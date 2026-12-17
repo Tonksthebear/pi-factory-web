@@ -151,10 +151,25 @@ function normalizeThreadStatus(raw: unknown): ThreadStatus {
   ) {
     return val;
   }
+  if (val === "retired" || val === "closed" || val === "stopped" || val === "finished") {
+    return "completed";
+  }
   if (val === "active" || val === "working" || val === "streaming" || val === "busy") {
     return "running";
   }
   return "idle";
+}
+
+function isRecordRetired(
+  rec: JsonRecord,
+  nested?: JsonRecord | null,
+  statusVal?: unknown,
+): boolean {
+  if (asBoolean(rec.retired, false) || asBoolean(nested?.retired, false)) {
+    return true;
+  }
+  const stateStr = asString(statusVal ?? nested?.state ?? rec.state ?? rec.status).toLowerCase();
+  return stateStr === "retired";
 }
 
 function normalizeDelegateStatus(raw: unknown): DelegateStatus {
@@ -351,10 +366,9 @@ export function adaptThread(raw: unknown): ThreadSummary {
   const rec = asRecord(raw);
   const id = asString(rec.threadId ?? rec.thread_id ?? rec.id);
   const tokens = extractTokens(rec);
-  const statusField =
-    rec.status && typeof rec.status === "object"
-      ? asRecord(rec.status).state
-      : rec.state ?? rec.status;
+  const statusObj = rec.status && typeof rec.status === "object" ? asRecord(rec.status) : null;
+  const statusField = statusObj ? statusObj.state : rec.state ?? rec.status;
+  const retired = isRecordRetired(rec, statusObj, statusField);
 
   const projectId = asString(
     rec.project_id ??
@@ -370,7 +384,8 @@ export function adaptThread(raw: unknown): ThreadSummary {
     title: asString(rec.targetLabel ?? rec.title, id || "Thread"),
     role: asString(rec.role ?? rec.kind, "agent"),
     model: asString(rec.model, "unknown"),
-    status: normalizeThreadStatus(statusField),
+    status: retired ? "completed" : normalizeThreadStatus(statusField),
+    ...(retired ? { retired: true } : {}),
     inputTokens: tokens.input,
     outputTokens: tokens.output,
     totalTokens: tokens.total,
@@ -392,6 +407,7 @@ export function adaptTaskThreadLink(
   const id = asString(rec.thread_id ?? rec.threadId ?? rec.id);
   const statusObj = rec.status && typeof rec.status === "object" ? asRecord(rec.status) : null;
   const statusVal = statusObj ? statusObj.state : rec.status ?? rec.state;
+  const retired = isRecordRetired(rec, statusObj, statusVal);
   const tokens = extractTokens(rec);
   const role = asString(rec.kind ?? rec.role, "agent");
 
@@ -402,7 +418,8 @@ export function adaptTaskThreadLink(
     title: asString(rec.title ?? rec.label, `${fallbackTaskKey} ${role}`),
     role,
     model: asString(rec.model ?? statusObj?.model, "unknown"),
-    status: normalizeThreadStatus(statusVal),
+    status: retired ? "completed" : normalizeThreadStatus(statusVal),
+    ...(retired ? { retired: true } : {}),
     inputTokens: tokens.input,
     outputTokens: tokens.output,
     totalTokens: tokens.total,
@@ -851,9 +868,9 @@ function adaptDaemonGateRun(
     status,
     startedAt: asIsoTimestamp(rec.created_at ?? rec.started_at),
     finishedAt:
-      rec.ended_at !== undefined
+      rec.ended_at !== undefined && rec.ended_at !== null
         ? asIsoTimestamp(rec.ended_at)
-        : rec.finished_at !== undefined
+        : rec.finished_at !== undefined && rec.finished_at !== null
           ? asIsoTimestamp(rec.finished_at)
           : undefined,
     checks,
@@ -1365,9 +1382,12 @@ export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): T
   const activeTool =
     adaptedLive.activeTool ?? asOptionalString(rec.activeTool ?? rec.active_tool);
 
-  const status = normalizeThreadStatus(
-    adaptedLive.status ?? rec.state ?? rec.status ?? (adaptedLive.live ? "running" : "idle"),
-  );
+  const liveRec = rec.live && typeof rec.live === "object" ? asRecord(rec.live) : null;
+  const statusRaw = adaptedLive.status ?? rec.state ?? rec.status;
+  const retired = isRecordRetired(rec, liveRec, statusRaw);
+  const status = retired
+    ? "completed"
+    : normalizeThreadStatus(statusRaw ?? (adaptedLive.live ? "running" : "idle"));
   const hasUsage = Boolean(rec.usage || rec.tokens || rec.totalTokens || rec.total_tokens);
   const tokens = hasUsage ? extractTokens(rec) : undefined;
 
@@ -1378,6 +1398,7 @@ export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): T
     role: asString(rec.role, "agent"),
     model: asString(rec.model, "unknown"),
     status,
+    ...(retired ? { retired: true } : {}),
     taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
     live: adaptedLive.live,
     liveState: adaptedLive.liveState,
@@ -1550,12 +1571,15 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
       adaptedLive?.activeTool ?? asOptionalString(update.activeTool ?? update.active_tool);
     const usage = update.usage ? extractTokens(update) : undefined;
     const statusRaw = adaptedLive?.status ?? update.state ?? update.status;
+    const liveRec = update.live && typeof update.live === "object" ? asRecord(update.live) : null;
+    const retired = isRecordRetired(update, liveRec, statusRaw) || asBoolean(rec.retired, false);
 
     return {
       type: "thread_update",
       threadId,
       taskKey: asOptionalString(rec.task_key ?? rec.taskKey ?? update.task_key ?? update.taskKey),
-      status: statusRaw ? normalizeThreadStatus(statusRaw) : undefined,
+      status: retired ? "completed" : statusRaw ? normalizeThreadStatus(statusRaw) : undefined,
+      ...(retired ? { retired: true } : {}),
       live: adaptedLive?.live,
       liveState: adaptedLive?.liveState,
       activeTool,

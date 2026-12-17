@@ -165,9 +165,12 @@ export function Workspace() {
     const fallback =
       selectedThreadFallback?.id === selectedThreadId ? selectedThreadFallback : null;
     if (live && fallback) {
+      const retired = Boolean(live.retired || fallback.retired) || undefined;
       return {
         ...fallback,
         ...live,
+        status: retired ? "completed" : live.status,
+        retired,
         taskKey: live.taskKey ?? fallback.taskKey,
         role: live.role || fallback.role,
       };

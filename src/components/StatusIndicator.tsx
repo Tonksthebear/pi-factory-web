@@ -136,13 +136,13 @@ export type ExecutionPhase =
   | "building"
   | "gating"
   | "merging"
-  | "paused"
   | "done"
   | "cancelled";
 
 /**
  * Shared phase/stage interpretation used by both TaskStatusIndicator and PipelineStepper
- * so the badge and pipeline stepper never disagree on the current execution phase.
+ * so the badge and pipeline stepper never disagree on the underlying execution phase,
+ * even when a task is paused or has an open human card.
  */
 export function resolveExecutionPhase(
   task: Pick<TaskSummary, "phase" | "paused"> & {
@@ -152,12 +152,11 @@ export function resolveExecutionPhase(
 ): ExecutionPhase {
   if (task.phase === "done") return "done";
   if (task.phase === "cancelled") return "cancelled";
-  if (task.paused || task.phase === "paused") return "paused";
 
   const raw = (task.rawPhase ?? "").trim().toLowerCase();
   const stage = (task.stage ?? "").trim().toLowerCase();
 
-  // Explicit rawPhase takes precedence over stage label
+  // Explicit non-paused rawPhase takes precedence over stage label
   if (raw === "shaping") return "shaping";
   if (raw === "drafting") return "drafting";
   if (raw === "merging") return "merging";
@@ -167,18 +166,23 @@ export function resolveExecutionPhase(
 
   // Normalized phase takes precedence over stage label
   if (task.phase === "queued") {
-    if (stage === "shaping") return "shaping";
+    if (stage.includes("shap")) return "shaping";
     if (stage === "draft") return "drafting";
     return "queued";
   }
   if (task.phase === "review") return "gating";
-  if (task.phase === "blocked") return "paused";
 
-  if (task.phase === "running" || task.phase === "active") {
-    if (stage.includes("merg")) return "merging";
-    if (stage.includes("verif") || stage.includes("gate") || stage.includes("review")) {
-      return "gating";
-    }
+  // When paused/blocked (or running/active without a more specific rawPhase), preserve the underlying stage
+  if (stage.includes("shap")) return "shaping";
+  if (stage === "draft") return "drafting";
+  if (stage.includes("merg")) return "merging";
+  if (stage.includes("verif") || stage.includes("gate") || stage.includes("review")) {
+    return "gating";
+  }
+  if (task.phase === "running" || task.phase === "active" || stage.includes("build")) {
+    return "building";
+  }
+  if (stage.includes("plan") || task.phase === "paused" || task.phase === "blocked") {
     return "building";
   }
 
@@ -195,6 +199,7 @@ export function resolveTaskVisualState(
   if (task.phase === "done") return "done";
   if (task.phase === "cancelled") return "cancelled";
   if ((task.openCardCount ?? 0) > 0) return "needs-you";
+  if (task.paused || task.phase === "paused" || task.phase === "blocked") return "paused";
   return resolveExecutionPhase(task);
 }
 
@@ -346,7 +351,8 @@ const AGENT_STATE_META: Record<AgentVisualState, AgentStateMeta> = {
   },
 };
 
-export function resolveAgentVisualState(status: ThreadStatus): AgentVisualState {
+export function resolveAgentVisualState(status: ThreadStatus, retired?: boolean): AgentVisualState {
+  if (retired) return "retired";
   switch (status) {
     case "running":
       return "active";
@@ -361,8 +367,8 @@ export function resolveAgentVisualState(status: ThreadStatus): AgentVisualState 
   }
 }
 
-export function isAgentInteractive(status: ThreadStatus): boolean {
-  return AGENT_STATE_META[resolveAgentVisualState(status)].interactive;
+export function isAgentInteractive(status: ThreadStatus, retired?: boolean): boolean {
+  return AGENT_STATE_META[resolveAgentVisualState(status, retired)].interactive;
 }
 
 function renderAgentIcon(state: AgentVisualState, size: number, animClass: string) {
@@ -383,16 +389,18 @@ function renderAgentIcon(state: AgentVisualState, size: number, animClass: strin
 
 export function AgentStatusIndicator({
   status,
+  retired,
   showLabel = true,
   size = 12,
   className,
 }: {
   status: ThreadStatus;
+  retired?: boolean;
   showLabel?: boolean;
   size?: number;
   className?: string;
 }) {
-  const visualState = resolveAgentVisualState(status);
+  const visualState = resolveAgentVisualState(status, retired);
   const meta = AGENT_STATE_META[visualState];
 
   return (

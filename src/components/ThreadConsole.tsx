@@ -476,6 +476,9 @@ export function ThreadConsole({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const consoleRef = useRef<HTMLElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastHandledFocusKeyRef = useRef(0);
+  const composerHasFocusRef = useRef(false);
+  const prevCanSendRef = useRef(false);
   const prevCommittedCountRef = useRef(0);
   const autoFollowRef = useRef(autoFollow);
   autoFollowRef.current = autoFollow;
@@ -711,17 +714,30 @@ export function ThreadConsole({
   }, [draft, threadId]);
 
   const effectiveStatus: ThreadStatus = transcript?.status ?? thread?.status ?? "idle";
-  const canSend = Boolean(thread && isAgentInteractive(effectiveStatus));
+  const effectiveRetired = Boolean(transcript?.retired || thread?.retired);
+  const canSend = Boolean(thread && isAgentInteractive(effectiveStatus, effectiveRetired));
 
-  // Move keyboard focus into the console when a thread is explicitly opened (desktop & mobile)
+  // Handle each explicit focus request once without re-triggering when canSend changes
   useEffect(() => {
     if (focusRequestKey <= 0 || !threadId) return;
+    if (lastHandledFocusKeyRef.current === focusRequestKey) return;
+    lastHandledFocusKeyRef.current = focusRequestKey;
     if (canSend && textareaRef.current) {
       textareaRef.current.focus();
     } else if (consoleRef.current) {
       consoleRef.current.focus();
     }
-  }, [focusRequestKey, threadId, canSend]);
+  }, [focusRequestKey, threadId]);
+
+  // Recover focus into the console on retirement ONLY if the composer held focus
+  useEffect(() => {
+    const wasInteractive = prevCanSendRef.current;
+    prevCanSendRef.current = canSend;
+    if (wasInteractive && !canSend && composerHasFocusRef.current) {
+      composerHasFocusRef.current = false;
+      consoleRef.current?.focus();
+    }
+  }, [canSend]);
   const effectiveModel =
     transcript?.model && transcript.model !== "unknown"
       ? transcript.model
@@ -1249,6 +1265,12 @@ export function ThreadConsole({
               onChange={(e) => {
                 setHistoryCursor(-1);
                 setDraft(e.target.value);
+              }}
+              onFocus={() => {
+                composerHasFocusRef.current = true;
+              }}
+              onBlur={() => {
+                composerHasFocusRef.current = false;
               }}
               onKeyDown={handleComposerKeyDown}
               placeholder={`Message ${thread.title}...`}

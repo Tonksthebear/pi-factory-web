@@ -39,8 +39,6 @@ import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 import { TabsList, TabsPanel, TabsRoot, TabsTab } from "./ui/Tabs";
 
-export { computePipelineSteps, type PipelineStep, type StepStatus } from "./PipelineStepper";
-
 export interface TaskDashboardProps {
   taskKey: string;
   projects: ProjectSummary[];
@@ -126,7 +124,8 @@ export function TaskDashboard({
           ...thread,
           taskKey: live.taskKey ?? thread.taskKey ?? detail.key,
           role: live.role || thread.role,
-          status: live.status,
+          status: live.retired || thread.retired ? "completed" : live.status,
+          retired: Boolean(live.retired || thread.retired) || undefined,
           model: live.model || thread.model,
           inputTokens: live.inputTokens || thread.inputTokens,
           outputTokens: live.outputTokens || thread.outputTokens,
@@ -378,7 +377,7 @@ export function TaskDashboard({
           <div className="flex flex-wrap gap-2">
             {taskAgents.map((thread) => {
               const roleLabel = normalizeRoleLabel(thread.role);
-              const interactive = isAgentInteractive(thread.status);
+              const interactive = isAgentInteractive(thread.status, thread.retired);
               const isSelected = selectedThreadId === thread.id;
               return (
                 <button
@@ -397,7 +396,7 @@ export function TaskDashboard({
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-1.5">
                       <Badge variant={interactive ? "accent" : "muted"}>{roleLabel}</Badge>
-                      <AgentStatusIndicator status={thread.status} />
+                      <AgentStatusIndicator status={thread.status} retired={thread.retired} />
                     </div>
                     <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
                       <IconCpu size={11} className="shrink-0 opacity-70" aria-hidden="true" />

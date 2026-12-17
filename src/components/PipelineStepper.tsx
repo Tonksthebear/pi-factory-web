@@ -11,17 +11,30 @@ export interface PipelineStep {
   status: StepStatus;
 }
 
-function runTimestamp(run: GateRun): number {
-  const ts = Date.parse(run.finishedAt ?? run.startedAt);
+function parseRunMs(iso?: string): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
   return Number.isFinite(ts) ? ts : 0;
 }
 
+/**
+ * Unfinished runs have no finishedAt; compare by startedAt first (falling back to
+ * finishedAt only if startedAt is missing) and break ties by round descending.
+ */
 function sortRunsByRecency(runs: GateRun[]): GateRun[] {
   return [...runs].sort((a, b) => {
-    const timeDiff = runTimestamp(b) - runTimestamp(a);
-    if (timeDiff !== 0) return timeDiff;
+    const startDiff =
+      (parseRunMs(b.startedAt) || parseRunMs(b.finishedAt)) -
+      (parseRunMs(a.startedAt) || parseRunMs(a.finishedAt));
+    if (startDiff !== 0) return startDiff;
+    const endDiff = parseRunMs(b.finishedAt) - parseRunMs(a.finishedAt);
+    if (endDiff !== 0) return endDiff;
     return b.round - a.round;
   });
+}
+
+function normalizeStageKey(stage?: string): string {
+  return (stage ?? "").trim().toLowerCase();
 }
 
 function makeSteps(
@@ -40,27 +53,20 @@ function makeSteps(
   ];
 }
 
-function evaluateChecksStatus(checksRun: GateRun | undefined, hasReviewsRun: boolean): StepStatus {
-  if (!checksRun || checksRun.checks.length === 0) {
-    return hasReviewsRun ? "passed" : "active";
-  }
-  const checks = checksRun.checks;
+function evaluateChecksOutcome(run: GateRun): StepStatus {
+  const checks = run.checks;
   if (checks.some((c) => c.outcome === "failed")) return "failed";
   if (checks.some((c) => c.outcome === "running" || c.outcome === "pending")) return "active";
-  if (checks.every((c) => c.outcome === "passed" || c.outcome === "skipped")) return "passed";
+  if (checks.length > 0 && checks.every((c) => c.outcome === "passed" || c.outcome === "skipped")) {
+    return "passed";
+  }
   return "active";
 }
 
-function evaluateReviewsStatus(
-  reviewsRun: GateRun | undefined,
-  checkStatus: StepStatus,
-): StepStatus {
-  if (!reviewsRun || reviewsRun.reviews.length === 0) {
-    return checkStatus === "passed" ? "active" : "upcoming";
-  }
-  const reviews = reviewsRun.reviews;
+function evaluateReviewsOutcome(run: GateRun, checkStatus: StepStatus): StepStatus {
+  const reviews = run.reviews;
   if (reviews.some((r) => r.outcome === "changes_requested")) return "failed";
-  if (reviews.every((r) => r.outcome === "approved")) return "passed";
+  if (reviews.length > 0 && reviews.every((r) => r.outcome === "approved")) return "passed";
   if (reviews.some((r) => r.outcome === "running")) return "active";
   return checkStatus === "passed" ? "active" : "upcoming";
 }
@@ -68,29 +74,35 @@ function evaluateReviewsStatus(
 export function computePipelineSteps(detail: TaskDetail): PipelineStep[] {
   const execPhase = resolveExecutionPhase(detail);
   const runsByRecency = sortRunsByRecency(detail.gateRuns);
-  const latestChecksRun = runsByRecency.find((r) => r.checks.length > 0);
-  const latestReviewsRun = runsByRecency.find((r) => r.reviews.length > 0);
-  const hasAnyRun = runsByRecency.length > 0;
+  const currentStageKey = normalizeStageKey(detail.stage);
+
+  // Identify the current run for the current stage first before inspecting results
+  const currentStageRun = currentStageKey
+    ? runsByRecency.find((r) => normalizeStageKey(r.stage) === currentStageKey)
+    : runsByRecency[0];
+  const latestRun = currentStageRun ?? runsByRecency[0];
 
   if (execPhase === "done") {
     return makeSteps("passed", "passed", "passed", "passed", "passed");
   }
 
   if (execPhase === "cancelled") {
-    if (!hasAnyRun) {
+    if (!latestRun) {
       return makeSteps("upcoming", "upcoming", "upcoming", "upcoming", "upcoming");
     }
+    const latestChecksRun = runsByRecency.find((r) => r.checks.length > 0);
+    const latestReviewsRun = runsByRecency.find((r) => r.reviews.length > 0);
     const checkStatus: StepStatus = latestChecksRun
-      ? evaluateChecksStatus(latestChecksRun, Boolean(latestReviewsRun)) === "active"
+      ? evaluateChecksOutcome(latestChecksRun) === "active"
         ? "upcoming"
-        : evaluateChecksStatus(latestChecksRun, Boolean(latestReviewsRun))
+        : evaluateChecksOutcome(latestChecksRun)
       : latestReviewsRun
         ? "passed"
         : "upcoming";
     const reviewStatus: StepStatus = latestReviewsRun
-      ? evaluateReviewsStatus(latestReviewsRun, checkStatus) === "active"
+      ? evaluateReviewsOutcome(latestReviewsRun, checkStatus) === "active"
         ? "upcoming"
-        : evaluateReviewsStatus(latestReviewsRun, checkStatus)
+        : evaluateReviewsOutcome(latestReviewsRun, checkStatus)
       : "upcoming";
     return makeSteps("passed", "passed", checkStatus, reviewStatus, "upcoming");
   }
@@ -108,12 +120,57 @@ export function computePipelineSteps(detail: TaskDetail): PipelineStep[] {
   }
 
   if (execPhase === "gating") {
-    const checkStatus = evaluateChecksStatus(latestChecksRun, Boolean(latestReviewsRun));
-    const reviewStatus = evaluateReviewsStatus(latestReviewsRun, checkStatus);
+    const isReviewStage =
+      currentStageKey.includes("review") && !currentStageKey.includes("check");
+
+    // If the current stage's latest retry is running with no results yet, do not fall back to an older retry's outcome
+    if (
+      latestRun &&
+      (latestRun.status === "running" || latestRun.status === "pending") &&
+      latestRun.checks.length === 0 &&
+      latestRun.reviews.length === 0
+    ) {
+      if (isReviewStage) {
+        return makeSteps("passed", "passed", "passed", "active", "upcoming");
+      }
+      return makeSteps("passed", "passed", "active", "upcoming", "upcoming");
+    }
+
+    // For a separate review stage, pull checks from the latest checks stage run if the review run itself has no checks
+    const latestRunStageKey = normalizeStageKey(latestRun?.stage);
+    const checksRun =
+      latestRun && latestRun.checks.length > 0
+        ? latestRun
+        : runsByRecency.find(
+            (r) =>
+              r.checks.length > 0 &&
+              normalizeStageKey(r.stage) !== latestRunStageKey,
+          );
+    const reviewsRun =
+      latestRun && latestRun.reviews.length > 0
+        ? latestRun
+        : runsByRecency.find(
+            (r) =>
+              r.reviews.length > 0 &&
+              normalizeStageKey(r.stage) !== latestRunStageKey,
+          );
+
+    const checkStatus: StepStatus = checksRun
+      ? evaluateChecksOutcome(checksRun)
+      : reviewsRun || isReviewStage
+        ? "passed"
+        : "active";
+
+    const reviewStatus: StepStatus = reviewsRun
+      ? evaluateReviewsOutcome(reviewsRun, checkStatus)
+      : checkStatus === "passed"
+        ? "active"
+        : "upcoming";
+
     return makeSteps("passed", "passed", checkStatus, reviewStatus, "upcoming");
   }
 
-  // Building or paused mid-build
+  // Building
   return makeSteps("passed", "active", "upcoming", "upcoming", "upcoming");
 }
 

@@ -97,7 +97,7 @@ function ThreadGroup({
                 <div className="flex items-center gap-2">
                   <IconTerminal2 size={14} className="text-[var(--accent)] shrink-0" />
                   <span className="text-xs font-semibold text-[var(--text)]">{thread.title}</span>
-                  <AgentStatusIndicator status={thread.status} />
+                  <AgentStatusIndicator status={thread.status} retired={thread.retired} />
                 </div>
                 <div className="flex items-center gap-2 text-[11px] text-[var(--text-subtle)]">
                   <span>{formatTokens(thread.totalTokens)}</span>
