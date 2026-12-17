@@ -912,19 +912,45 @@ export function adaptTaskDetail(raw: unknown): TaskDetail {
   };
 }
 
+function extractTextContent(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((block) => {
+        if (typeof block === "string") return block;
+        const b = asRecord(block);
+        return asString(b.text ?? b.thinking ?? b.content ?? b.output);
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+function extractArgs(raw: unknown): Record<string, unknown> | string | undefined {
+  if (typeof raw === "string" && raw.trim().length > 0) return raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return undefined;
+}
+
 export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry {
   const rec = asRecord(raw);
-  const rawRole = asString(rec.role ?? rec.kind, "assistant");
+  const rawRole = asString(rec.role ?? rec.kind ?? rec.type, "assistant");
   const lowered = rawRole.toLowerCase();
   let kind: TranscriptEntryKind = "assistant";
   if (lowered === "user" || lowered === "human") {
     kind = "user";
+  } else if (lowered === "thinking" || lowered === "thought" || lowered === "reasoning") {
+    kind = "thinking";
   } else if (
     lowered === "toolresult" ||
     lowered === "tool_result" ||
     lowered === "tool" ||
     lowered === "toolcall" ||
-    lowered === "tool_call"
+    lowered === "tool_call" ||
+    lowered === "tool_use"
   ) {
     kind = "tool";
   } else if (lowered === "system") {
@@ -935,7 +961,31 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
   const status =
     rawStatus === "running" || rawStatus === "done" || rawStatus === "error"
       ? rawStatus
-      : undefined;
+      : rawStatus === "completed" || rawStatus === "ok" || rawStatus === "success"
+        ? "done"
+        : rawStatus === "failed"
+          ? "error"
+          : undefined;
+
+  const content =
+    extractTextContent(rec.content) ||
+    asString(rec.text ?? rec.body ?? rec.thinking);
+  const output = asOptionalString(rec.output ?? rec.stdout ?? rec.result);
+  const stderr = asOptionalString(rec.stderr);
+  const diff = asOptionalString(rec.diff ?? rec.patch);
+  const args = extractArgs(rec.args ?? rec.arguments ?? rec.input);
+  const durationMs =
+    typeof rec.durationMs === "number"
+      ? rec.durationMs
+      : typeof rec.duration_ms === "number"
+        ? rec.duration_ms
+        : undefined;
+  const exitCode =
+    typeof rec.exitCode === "number"
+      ? rec.exitCode
+      : typeof rec.exit_code === "number"
+        ? rec.exit_code
+        : undefined;
 
   return {
     id: asString(rec.id, `entry-${idx}`),
@@ -943,11 +993,27 @@ export function adaptTranscriptEntry(raw: unknown, idx: number): TranscriptEntry
     kind,
     author: asString(
       rec.author,
-      kind === "user" ? "You" : kind === "tool" ? "Tool" : kind === "system" ? "Factory" : "Agent",
+      kind === "user"
+        ? "You"
+        : kind === "tool"
+          ? "Tool"
+          : kind === "thinking"
+            ? "Thinking"
+            : kind === "system"
+              ? "Factory"
+              : "Agent",
     ),
-    content: asString(rec.content ?? rec.text ?? rec.body),
-    toolName: asOptionalString(rec.toolName ?? rec.tool_name),
+    content,
+    summary: asOptionalString(rec.summary ?? rec.title),
+    toolName: asOptionalString(rec.toolName ?? rec.tool_name ?? rec.name),
+    args,
+    output,
+    stderr,
+    diff,
+    durationMs,
+    exitCode,
     status,
+    streaming: typeof rec.streaming === "boolean" ? rec.streaming : undefined,
     tokenCount:
       typeof rec.tokenCount === "number"
         ? rec.tokenCount
@@ -966,10 +1032,15 @@ export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): T
     typeof rawLive === "boolean"
       ? rawLive
       : Boolean(liveObj && (!liveState || liveState.toLowerCase() !== "idle"));
+  const activeTool = liveObj
+    ? asOptionalString(liveObj.activeTool ?? liveObj.active_tool ?? liveObj.toolName)
+    : asOptionalString(rec.activeTool ?? rec.active_tool);
 
   const status = normalizeThreadStatus(
     liveState ?? rec.state ?? rec.status ?? (live ? "running" : "idle"),
   );
+  const hasUsage = Boolean(rec.usage || rec.tokens || rec.totalTokens || rec.total_tokens);
+  const tokens = hasUsage ? extractTokens(rec) : undefined;
 
   return {
     source: "live",
@@ -980,7 +1051,11 @@ export function adaptThreadTranscript(raw: unknown, fallbackThreadId: string): T
     status,
     taskKey: asOptionalString(rec.task_key ?? rec.taskKey),
     live,
-    entries: asArray(rec.messages).map(adaptTranscriptEntry),
+    activeTool,
+    inputTokens: tokens?.input,
+    outputTokens: tokens?.output,
+    totalTokens: tokens?.total,
+    entries: asArray(rec.messages ?? rec.entries).map(adaptTranscriptEntry),
   };
 }
 
@@ -1126,6 +1201,9 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
     const rawLive = update.live;
     const liveObj = rawLive && typeof rawLive === "object" ? asRecord(rawLive) : null;
     const liveState = liveObj ? asOptionalString(liveObj.state) : undefined;
+    const activeTool = liveObj
+      ? asOptionalString(liveObj.activeTool ?? liveObj.active_tool ?? liveObj.toolName)
+      : asOptionalString(update.activeTool ?? update.active_tool);
     const live =
       typeof rawLive === "boolean"
         ? rawLive
@@ -1141,6 +1219,7 @@ export function adaptWsFrame(raw: unknown): WsFrame | null {
       taskKey: asOptionalString(rec.task_key ?? rec.taskKey ?? update.task_key ?? update.taskKey),
       status: statusRaw ? normalizeThreadStatus(statusRaw) : undefined,
       live,
+      activeTool,
       usage,
       totalTokens: usage?.total,
       appendedMessages: appendedMessages.length > 0 ? appendedMessages : undefined,

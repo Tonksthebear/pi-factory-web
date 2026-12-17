@@ -38,6 +38,7 @@ export interface WsConnectionHandle {
   close: () => void;
   getState: () => ConnectionState;
   subscribeThread: (threadId: string | null) => void;
+  unsubscribeThread: (threadId: string) => void;
 }
 
 export class FactoryApiError extends Error {
@@ -294,6 +295,11 @@ export class FactoryClient {
         subscribeThread: (threadId: string | null) => {
           subscribedThreadId = threadId;
         },
+        unsubscribeThread: (threadId: string) => {
+          if (subscribedThreadId === threadId) {
+            subscribedThreadId = null;
+          }
+        },
       };
     }
 
@@ -307,6 +313,11 @@ export class FactoryClient {
         getState: () => state,
         subscribeThread: (threadId: string | null) => {
           subscribedThreadId = threadId;
+        },
+        unsubscribeThread: (threadId: string) => {
+          if (subscribedThreadId === threadId) {
+            subscribedThreadId = null;
+          }
         },
       };
     }
@@ -397,6 +408,10 @@ export class FactoryClient {
 
     return {
       close: () => {
+        if (subscribedThreadId && socketOpen && !closed) {
+          sendFrame({ type: "unsubscribe_thread", threadId: subscribedThreadId });
+        }
+        subscribedThreadId = null;
         closed = true;
         clearTimer();
         if (socket) {
@@ -421,6 +436,11 @@ export class FactoryClient {
         if (threadId) {
           sendFrame({ type: "subscribe_thread", threadId });
         }
+      },
+      unsubscribeThread: (threadId: string) => {
+        if (subscribedThreadId !== threadId) return;
+        subscribedThreadId = null;
+        sendFrame({ type: "unsubscribe_thread", threadId });
       },
     };
   }

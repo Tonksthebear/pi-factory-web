@@ -25,7 +25,9 @@ export {
 } from "./client";
 export { DEMO_BASE_TIME, DemoFactoryStore } from "./demo";
 export {
+  applyThreadUpdateToCache,
   FactoryClientProvider,
+  FactoryRealtimeProvider,
   factoryQueryKeys,
   useBootstrap,
   useDataSource,
@@ -33,7 +35,9 @@ export {
   useFactoryRealtime,
   useOperationMutation,
   useTaskDetail,
+  useThreadSubscription,
   useThreadTranscript,
+  type FactoryRealtimeContextValue,
   type OperationVariables,
 } from "./hooks";
 export {

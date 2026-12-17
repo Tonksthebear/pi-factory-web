@@ -210,7 +210,7 @@ export interface TaskDetail extends TaskSummary {
   recentEvents: FactoryEvent[];
 }
 
-export type TranscriptEntryKind = "user" | "assistant" | "tool" | "system";
+export type TranscriptEntryKind = "user" | "assistant" | "tool" | "thinking" | "system";
 
 export interface TranscriptEntry {
   id: string;
@@ -218,9 +218,19 @@ export interface TranscriptEntry {
   kind: TranscriptEntryKind;
   author: string;
   content: string;
+  summary?: string;
   toolName?: string;
+  args?: Record<string, unknown> | string;
+  output?: string;
+  stderr?: string;
+  diff?: string;
+  durationMs?: number;
+  exitCode?: number;
   status?: "running" | "done" | "error";
+  streaming?: boolean;
   tokenCount?: number;
+  optimistic?: boolean;
+  deliveryStatus?: "sending" | "delivered" | "failed";
 }
 
 export interface ThreadTranscript {
@@ -232,6 +242,10 @@ export interface ThreadTranscript {
   status: ThreadStatus;
   taskKey?: string;
   live: boolean;
+  activeTool?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
   entries: TranscriptEntry[];
 }
 
@@ -367,6 +381,7 @@ export interface WsThreadUpdateFrame {
   taskKey?: string;
   status?: ThreadStatus;
   live?: boolean;
+  activeTool?: string;
   totalTokens?: number;
   usage?: { input: number; output: number; total: number };
   appendedMessages?: TranscriptEntry[];

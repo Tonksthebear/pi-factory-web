@@ -2,14 +2,17 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
+  type QueryClient,
   type UseMutationResult,
   type UseQueryResult,
 } from "@tanstack/react-query";
 import {
   createContext,
   createElement,
+  useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -28,7 +31,9 @@ import type {
   OperationResponse,
   TaskDetail,
   ThreadTranscript,
+  TranscriptEntry,
   WsFrame,
+  WsThreadUpdateFrame,
 } from "./types";
 
 export const factoryQueryKeys = {
@@ -148,10 +153,95 @@ export function useOperationMutation(): UseMutationResult<
   });
 }
 
+function mergeTranscriptEntries(
+  existing: TranscriptEntry[],
+  appended: TranscriptEntry[],
+): TranscriptEntry[] {
+  if (appended.length === 0) return existing;
+  const next = [...existing];
+  const indexById = new Map(next.map((entry, idx) => [entry.id, idx]));
+  for (const incoming of appended) {
+    const existingIdx = indexById.get(incoming.id);
+    if (existingIdx !== undefined) {
+      next[existingIdx] = { ...next[existingIdx], ...incoming };
+    } else {
+      indexById.set(incoming.id, next.length);
+      next.push(incoming);
+    }
+  }
+  return next;
+}
+
+export function applyThreadUpdateToCache(
+  queryClient: QueryClient,
+  frame: WsThreadUpdateFrame,
+): void {
+  const appended = frame.appendedMessages ?? (frame.entry ? [frame.entry] : []);
+
+  queryClient.setQueryData<ThreadTranscript | undefined>(
+    factoryQueryKeys.threadTranscript("live", frame.threadId),
+    (prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        status: frame.status ?? prev.status,
+        live: frame.live !== undefined ? frame.live : prev.live,
+        activeTool: frame.activeTool !== undefined ? frame.activeTool : frame.live === false ? undefined : prev.activeTool,
+        inputTokens: frame.usage?.input ?? prev.inputTokens,
+        outputTokens: frame.usage?.output ?? prev.outputTokens,
+        totalTokens: frame.usage?.total ?? frame.totalTokens ?? prev.totalTokens,
+        entries: mergeTranscriptEntries(prev.entries, appended),
+      };
+    },
+  );
+
+  queryClient.setQueryData<BootstrapResponse | undefined>(
+    factoryQueryKeys.bootstrap("live"),
+    (prev) => {
+      if (!prev) return prev;
+      const lastEntry = appended[appended.length - 1];
+      return {
+        ...prev,
+        threads: prev.threads.map((th) => {
+          if (th.id !== frame.threadId) return th;
+          return {
+            ...th,
+            status: frame.status ?? th.status,
+            inputTokens: frame.usage?.input ?? th.inputTokens,
+            outputTokens: frame.usage?.output ?? th.outputTokens,
+            totalTokens: frame.usage?.total ?? frame.totalTokens ?? th.totalTokens,
+            updatedAt: frame.updatedAt,
+            lastMessagePreview: lastEntry?.content ? lastEntry.content.slice(0, 140) : th.lastMessagePreview,
+          };
+        }),
+      };
+    },
+  );
+}
+
+export interface FactoryRealtimeContextValue {
+  connectionState: ConnectionState;
+  offlineFallback: boolean;
+  subscribeThread: (threadId: string | null) => void;
+  unsubscribeThread: (threadId: string) => void;
+}
+
+const FactoryRealtimeContext = createContext<FactoryRealtimeContextValue | null>(null);
+
+export function FactoryRealtimeProvider({
+  value,
+  children,
+}: {
+  value: FactoryRealtimeContextValue;
+  children: ReactNode;
+}) {
+  return createElement(FactoryRealtimeContext.Provider, { value }, children);
+}
+
 export function useFactoryRealtime(
   selectedThreadId: string | null = null,
   onFrame?: (frame: WsFrame) => void,
-): { connectionState: ConnectionState; offlineFallback: boolean } {
+): FactoryRealtimeContextValue {
   const client = useFactoryClient();
   const queryClient = useQueryClient();
   const [connectionState, setConnectionState] = useState<ConnectionState>(() =>
@@ -216,10 +306,12 @@ export function useFactoryRealtime(
             });
           }
         } else if (frame.type === "thread_update") {
-          void queryClient.invalidateQueries({
-            queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
-          });
-          void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap("live") });
+          applyThreadUpdateToCache(queryClient, frame);
+          if (!frame.appendedMessages && !frame.entry) {
+            void queryClient.invalidateQueries({
+              queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
+            });
+          }
           if (frame.taskKey) {
             void queryClient.invalidateQueries({
               queryKey: factoryQueryKeys.taskDetail("live", frame.taskKey),
@@ -245,5 +337,54 @@ export function useFactoryRealtime(
     handleRef.current?.subscribeThread(selectedThreadId);
   }, [selectedThreadId]);
 
-  return { connectionState, offlineFallback };
+  const subscribeThread = useCallback((threadId: string | null) => {
+    handleRef.current?.subscribeThread(threadId);
+  }, []);
+
+  const unsubscribeThread = useCallback((threadId: string) => {
+    handleRef.current?.unsubscribeThread(threadId);
+  }, []);
+
+  return useMemo(
+    () => ({ connectionState, offlineFallback, subscribeThread, unsubscribeThread }),
+    [connectionState, offlineFallback, subscribeThread, unsubscribeThread],
+  );
+}
+
+export function useThreadSubscription(threadId: string | null): void {
+  const realtime = useContext(FactoryRealtimeContext);
+  const client = useFactoryClient();
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (!threadId) return;
+
+    if (realtime) {
+      realtime.subscribeThread(threadId);
+      return () => {
+        realtime.unsubscribeThread(threadId);
+      };
+    }
+
+    if (client.isExplicitDemoMode()) return;
+
+    const handle = client.connectWebSocket({
+      onFrame: (frame) => {
+        if (frame.type === "thread_update") {
+          applyThreadUpdateToCache(queryClient, frame);
+          if (!frame.appendedMessages && !frame.entry) {
+            void queryClient.invalidateQueries({
+              queryKey: factoryQueryKeys.threadTranscript("live", frame.threadId),
+            });
+          }
+        }
+      },
+    });
+    handle.subscribeThread(threadId);
+
+    return () => {
+      handle.unsubscribeThread(threadId);
+      handle.close();
+    };
+  }, [threadId, realtime, client, queryClient]);
 }
