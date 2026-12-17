@@ -218,7 +218,7 @@ export interface LiveToolCall {
   name: string;
   args?: Record<string, unknown> | string;
   summary?: string;
-  status?: "running" | "done" | "error" | "waiting";
+  status?: "running" | "done" | "error" | "waiting" | "sleeping";
   output?: string;
   stderr?: string;
   diff?: string;
@@ -247,7 +247,7 @@ export interface TranscriptEntry {
   diff?: string;
   durationMs?: number;
   exitCode?: number;
-  status?: "running" | "done" | "error" | "waiting";
+  status?: "running" | "done" | "error" | "waiting" | "sleeping";
   streaming?: boolean;
   tokenCount?: number;
   optimistic?: boolean;

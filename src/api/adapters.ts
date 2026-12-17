@@ -945,7 +945,13 @@ function normalizeLiveToolStatus(
   isError?: boolean,
 ): LiveToolCall["status"] {
   const val = asOptionalString(raw)?.toLowerCase();
-  if (val === "running" || val === "done" || val === "error" || val === "waiting") {
+  if (
+    val === "running" ||
+    val === "done" ||
+    val === "error" ||
+    val === "waiting" ||
+    val === "sleeping"
+  ) {
     return val;
   }
   if (val === "completed" || val === "ok" || val === "success") return "done";
@@ -1034,9 +1040,18 @@ export function adaptLiveState(rawLive: unknown): {
   };
 }
 
-function normalizeEntryStatus(raw: unknown, isError?: boolean): "running" | "done" | "error" | undefined {
+function normalizeEntryStatus(
+  raw: unknown,
+  isError?: boolean,
+): TranscriptEntry["status"] {
   const rawStatus = asOptionalString(raw)?.toLowerCase();
-  if (rawStatus === "running" || rawStatus === "done" || rawStatus === "error") {
+  if (
+    rawStatus === "running" ||
+    rawStatus === "done" ||
+    rawStatus === "error" ||
+    rawStatus === "waiting" ||
+    rawStatus === "sleeping"
+  ) {
     return rawStatus;
   }
   if (rawStatus === "completed" || rawStatus === "ok" || rawStatus === "success") {
@@ -1044,6 +1059,9 @@ function normalizeEntryStatus(raw: unknown, isError?: boolean): "running" | "don
   }
   if (rawStatus === "failed" || isError) {
     return "error";
+  }
+  if (rawStatus === "pending" || rawStatus === "queued") {
+    return "waiting";
   }
   return undefined;
 }
@@ -1141,6 +1159,7 @@ export function mergeToolResultIntoEntry(
   result: TranscriptEntry,
 ): TranscriptEntry {
   const resultOutput = result.output ?? (result.content || undefined);
+  const nextStatus = result.status ?? target.status;
   return {
     ...target,
     toolName: target.toolName ?? result.toolName,
@@ -1152,8 +1171,8 @@ export function mergeToolResultIntoEntry(
     content: target.content || result.content,
     durationMs: result.durationMs ?? target.durationMs,
     exitCode: result.exitCode ?? target.exitCode,
-    status: result.status ?? "done",
-    streaming: false,
+    status: nextStatus,
+    streaming: nextStatus === "done" || nextStatus === "error" ? false : target.streaming,
   };
 }
 

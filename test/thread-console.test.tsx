@@ -11,7 +11,11 @@ import {
 import { App } from "../src/App";
 import { classifyDiffLines, CodeBlock } from "../src/components/CodeBlock";
 import { parseMarkdownBlocks, RichTranscriptText } from "../src/components/RichTranscriptText";
-import { resolveComposerRoute, ThreadConsole } from "../src/components/ThreadConsole";
+import {
+  resolveComposerRoute,
+  ThreadConsole,
+  toDaemonSwapRole,
+} from "../src/components/ThreadConsole";
 import { ThemeProvider, useTheme } from "../src/lib/theme";
 
 class MockWebSocket {
@@ -246,6 +250,12 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
                   output: "export const MAX = 15;",
                 },
                 {
+                  callId: "tc-live-sleep",
+                  name: "run_command",
+                  args: { command: "factory_wait" },
+                  status: "sleeping",
+                },
+                {
                   callId: "tc-live-run",
                   name: "run_command",
                   args: { command: "npm test" },
@@ -327,16 +337,40 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     fireEvent.click(doneLiveBtn);
     expect(container.textContent).toContain("export const MAX = 15;");
 
-    // Pulse bar lists ONLY the running tool (run_command), not the done tool (read_file)
+    // Live slot with status: "sleeping" renders sleeping status + badge, NOT "Ran" and NOT in running pulse
+    const sleepLiveBtn = screen.getByRole("button", { name: /Sleeping factory_wait/ });
+    expect(sleepLiveBtn.closest("[data-tool-status]")).toHaveAttribute("data-tool-status", "sleeping");
+    expect(within(sleepLiveBtn).getByText("sleeping")).toBeInTheDocument();
+
+    // Unresolved historical call stays unspecified even after repeated snapshot refresh
+    const orphanBtn = screen.getByRole("button", { name: /Read README\.md/ });
+    expect(orphanBtn.closest("[data-tool-status]")).toHaveAttribute("data-tool-status", "unspecified");
+
+    // Pulse bar lists ONLY the running tool (run_command), not the done or sleeping tools
     expect(screen.getByRole("status")).toHaveTextContent("Running run_command...");
 
-    // Authoritative live update with activeTools: [] clears stale tool name from pulse
+    // Repeat the unresolved tool call in a thread_subscribed refresh -> MUST stay unspecified (not done!)
     act(() => {
       ws.emitMessage({
-        type: "thread_update",
+        type: "thread_subscribed",
         threadId: "thr-daemon",
-        update: {
+        snapshot: {
+          threadId: "thr-daemon",
+          targetLabel: "ACME-12 Builder",
+          role: "builder",
+          model: "claude-sonnet-4",
           live: { state: "active", activeTools: [], streamingText: "Finishing summary..." },
+          messages: [
+            {
+              id: "asst-1",
+              timestamp: 1765994400000,
+              role: "assistant",
+              content: "Updating the retry worker.",
+              toolCalls: [
+                { callId: "tc-orphan-hist", name: "read_file", arguments: { path: "README.md" } },
+              ],
+            },
+          ],
         },
       });
     });
@@ -344,6 +378,9 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     await waitFor(() => {
       expect(screen.getByRole("status")).toHaveTextContent("Streaming reply...");
     });
+    expect(
+      screen.getByRole("button", { name: /Read README\.md/ }).closest("[data-tool-status]"),
+    ).toHaveAttribute("data-tool-status", "unspecified");
 
     // Idle update -> pulse disappears even though tc-orphan-hist had no recorded result or status
     act(() => {
@@ -482,7 +519,8 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     const consoleAside = await screen.findByRole("complementary", { name: "Thread ACME-12 Builder" });
     expect(await within(consoleAside).findByText("Live WS message 3")).toBeInTheDocument();
 
-    // Slow HTTP snapshot finishes -> does NOT clobber m-3
+    // Slow HTTP snapshot returns an overlapping mid-window [m-2, m-3] while cache already has [m-1, m-2, m-3]
+    // -> MUST NOT reorder [m-2, m-3] ahead of m-1!
     await act(async () => {
       resolveSlowHttp(
         new Response(
@@ -493,7 +531,8 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
             model: "claude-sonnet-4",
             live: { state: "running" },
             messages: [
-              { id: "m-1", timestamp: 1765994400000, role: "assistant", content: "Older message 1" },
+              { id: "m-2", timestamp: 1765994405000, role: "assistant", content: "Snapshot message 2" },
+              { id: "m-3", timestamp: 1765994410000, role: "assistant", content: "Live WS message 3" },
             ],
           }),
           { status: 200 },
@@ -501,7 +540,14 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
       );
     });
 
-    expect(within(consoleAside).getByText("Live WS message 3")).toBeInTheDocument();
+    const textAfterSlowHttp = consoleAside.textContent ?? "";
+    expect(textAfterSlowHttp.indexOf("Older message 1")).toBeGreaterThan(-1);
+    expect(textAfterSlowHttp.indexOf("Older message 1")).toBeLessThan(
+      textAfterSlowHttp.indexOf("Snapshot message 2"),
+    );
+    expect(textAfterSlowHttp.indexOf("Snapshot message 2")).toBeLessThan(
+      textAfterSlowHttp.indexOf("Live WS message 3"),
+    );
 
     // Reconnect snapshot only includes recent [m-3, m-4] -> older m-1 and m-2 remain preserved in order!
     act(() => {
@@ -908,6 +954,13 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
             { status: 400 },
           );
         }
+        const allowedRoles = new Set(["worker", "respondent", "orchestrator", "delegate", "lead"]);
+        if (body.role !== undefined && !allowedRoles.has(String(body.role))) {
+          return new Response(
+            JSON.stringify({ ok: false, error: `Invalid swap-thread role: ${String(body.role)}` }),
+            { status: 400 },
+          );
+        }
         return new Response(JSON.stringify({ ok: true, result: { threadId: body.thread } }), {
           status: 200,
         });
@@ -936,7 +989,15 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     fireEvent.click(await screen.findByText("Card One"));
     await screen.findByRole("complementary", { name: "Thread ACME-12 Builder" });
 
-    // 1. Model swap sends ONLY `thread` (never `task`) plus `role` and `project` for disambiguation
+    // Verify daemon role alias mapping
+    expect(toDaemonSwapRole("builder")).toBe("worker");
+    expect(toDaemonSwapRole("reviewer")).toBe("respondent");
+    expect(toDaemonSwapRole("orchestrator")).toBe("orchestrator");
+    expect(toDaemonSwapRole("delegate")).toBe("delegate");
+    expect(toDaemonSwapRole("lead")).toBe("lead");
+    expect(toDaemonSwapRole("unknown-role")).toBeUndefined();
+
+    // 1. Model swap sends ONLY `thread` (never `task`) plus daemon wire `role: "worker"` and `project`
     fireEvent.keyDown(window, { key: "s" });
     const swapDialog = await screen.findByRole("dialog", { name: "Swap thread model" });
     fireEvent.click(within(swapDialog).getByRole("button", { name: "Gemini 2.5 Pro" }));
@@ -946,14 +1007,14 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     expect(swapBodies[0]).toEqual({
       thread: "thr-1",
       project: "proj-acme",
-      role: "builder",
+      role: "worker",
       provider: "google",
       model: "gemini-2.5-pro",
       reason: "Operator requested model swap",
     });
     expect(swapBodies[0]).not.toHaveProperty("task");
 
-    // 2. Concurrent card decisions: starting Card 2 does NOT re-enable Card 1!
+    // 2. Concurrent card decisions: starting Card 2 keeps BOTH cards disabled in Console AND on TodayTab!
     fireEvent.keyDown(window, { key: "c" });
     const cardDialog = await screen.findByRole("dialog", { name: "Answer open card" });
     const note1 = within(cardDialog).getByLabelText("Decision note for Card One");
@@ -968,10 +1029,15 @@ describe("ThreadConsole daemon contract, live state, virtualization, and workspa
     expect(btn1).toBeDisabled();
     expect(btn2).not.toBeDisabled();
 
-    // Start Card 2 while Card 1 is still pending -> BOTH remain disabled
+    // Start Card 2 while Card 1 is still pending -> BOTH remain disabled in dialog AND on TodayTab
     fireEvent.click(btn2);
     expect(btn1).toBeDisabled();
     expect(btn2).toBeDisabled();
+    const allApproveOneButtons = screen.getAllByRole("button", { name: "Approve One" });
+    const allApproveTwoButtons = screen.getAllByRole("button", { name: "Approve Two" });
+    for (const btn of [...allApproveOneButtons, ...allApproveTwoButtons]) {
+      expect(btn).toBeDisabled();
+    }
 
     await waitFor(() => {
       expect(pendingDecides["card-1"]).toBeDefined();

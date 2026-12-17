@@ -5,6 +5,7 @@ import {
   IconArrowLeft,
   IconCheck,
   IconChevronRight,
+  IconClock,
   IconCpu,
   IconLoader2,
   IconMaximize,
@@ -18,6 +19,7 @@ import {
   IconTerminal2,
   IconTool,
   IconX,
+  IconZzz,
 } from "@tabler/icons-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -111,17 +113,42 @@ function deriveToolSummary(entry: TranscriptEntry): string {
 
   const lower = tool.toLowerCase();
   const suffix = entry.status === "done" ? " ✓" : entry.status === "error" ? " ✗" : "";
+  const isWaiting = entry.status === "waiting";
+  const isSleeping = entry.status === "sleeping";
 
   if ((lower.includes("edit") || lower.includes("write") || lower.includes("patch")) && path) {
-    return `${entry.status === "running" ? "Editing" : "Edited"} ${path}${suffix}`;
+    const verb = isSleeping
+      ? "Sleeping"
+      : isWaiting
+        ? "Waiting"
+        : entry.status === "running"
+          ? "Editing"
+          : "Edited";
+    return `${verb} ${path}${suffix}`;
   }
   if ((lower.includes("run") || lower.includes("bash") || lower.includes("exec")) && command) {
     const shortCmd = command.length > 48 ? `${command.slice(0, 45)}...` : command;
-    return `${entry.status === "running" ? "Running" : "Ran"} ${shortCmd}${suffix}`;
+    const verb = isSleeping
+      ? "Sleeping"
+      : isWaiting
+        ? "Waiting"
+        : entry.status === "running"
+          ? "Running"
+          : "Ran";
+    return `${verb} ${shortCmd}${suffix}`;
   }
   if (lower.includes("read") && path) {
-    return `${entry.status === "running" ? "Reading" : "Read"} ${path}${suffix}`;
+    const verb = isSleeping
+      ? "Sleeping"
+      : isWaiting
+        ? "Waiting"
+        : entry.status === "running"
+          ? "Reading"
+          : "Read";
+    return `${verb} ${path}${suffix}`;
   }
+  if (isSleeping) return `Sleeping: ${tool}`;
+  if (isWaiting) return `Waiting: ${tool}`;
   return `${tool}${suffix}`;
 }
 
@@ -144,16 +171,31 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
-const SUPPORTED_SWAP_ROLES = new Set([
-  "builder",
-  "worker",
-  "reviewer",
-  "orchestrator",
-  "delegate",
-  "planner",
-  "verifier",
-  "shaper",
-]);
+export type DaemonSwapRole = "worker" | "respondent" | "orchestrator" | "delegate" | "lead";
+
+export function toDaemonSwapRole(role?: string): DaemonSwapRole | undefined {
+  if (!role) return undefined;
+  const normalized = role.trim().toLowerCase();
+  if (
+    normalized === "worker" ||
+    normalized === "builder" ||
+    normalized === "planner" ||
+    normalized === "shaper"
+  ) {
+    return "worker";
+  }
+  if (
+    normalized === "respondent" ||
+    normalized === "reviewer" ||
+    normalized === "verifier"
+  ) {
+    return "respondent";
+  }
+  if (normalized === "orchestrator" || normalized === "delegate" || normalized === "lead") {
+    return normalized;
+  }
+  return undefined;
+}
 
 const MODEL_PRESETS = [
   { provider: "anthropic", model: "claude-sonnet-4", label: "Claude Sonnet 4" },
@@ -171,7 +213,6 @@ export interface ThreadConsoleProps {
   thread: ThreadSummary | null;
   task?: TaskSummary | null;
   openCards?: CardItem[];
-  busyCardId?: string | null;
   busyCardIds?: Readonly<Record<string, boolean>>;
   source?: DataSource;
   showBackButton?: boolean;
@@ -219,6 +260,10 @@ function ToolEntryCard({ entry }: { entry: TranscriptEntry }) {
             <IconCheck size={13} className="shrink-0 text-[var(--success)]" />
           ) : entry.status === "error" ? (
             <IconAlertCircle size={13} className="shrink-0 text-[var(--danger)]" />
+          ) : entry.status === "sleeping" ? (
+            <IconZzz size={13} className="shrink-0 text-[var(--warning)]" />
+          ) : entry.status === "waiting" ? (
+            <IconClock size={13} className="shrink-0 text-[var(--warning)]" />
           ) : (
             <IconTool size={13} className="shrink-0 text-[var(--text-subtle)]" />
           )}
@@ -227,6 +272,11 @@ function ToolEntryCard({ entry }: { entry: TranscriptEntry }) {
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-2 text-[10px] text-[var(--text-subtle)]">
+          {(entry.status === "sleeping" || entry.status === "waiting") && (
+            <span className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--warning)]">
+              {entry.status}
+            </span>
+          )}
           {durationLabel && <span className="font-mono-code">{durationLabel}</span>}
           <span>{formatShortTime(entry.timestamp)}</span>
           <IconChevronRight
@@ -374,7 +424,6 @@ export function ThreadConsole({
   thread,
   task = null,
   openCards = [],
-  busyCardId = null,
   busyCardIds,
   source,
   showBackButton = false,
@@ -887,14 +936,15 @@ export function ThreadConsole({
     e.preventDefault();
     if (!thread || !swapModel.trim()) return;
     // Target exclusively by threadId (never both task + thread), while retaining
-    // supported role and project for daemon multi-role disambiguation.
-    const normalizedRole = thread.role.trim().toLowerCase();
+    // the daemon-schema role (`worker` | `respondent` | `orchestrator` | `delegate` | `lead`)
+    // and project for multi-role disambiguation.
+    const daemonRole = toDaemonSwapRole(thread.role);
     const payload: SwapThreadPayload = {
       threadId: thread.id,
       provider: swapProvider.trim() || "anthropic",
       model: swapModel.trim(),
       reason: swapReason.trim() || "Operator model swap",
-      ...(SUPPORTED_SWAP_ROLES.has(normalizedRole) ? { role: normalizedRole } : {}),
+      ...(daemonRole ? { role: daemonRole } : {}),
       ...(thread.projectId ? { project: thread.projectId } : {}),
     };
     try {
@@ -915,7 +965,7 @@ export function ThreadConsole({
   };
 
   const handleAnswerInlineCard = async (card: CardItem, optionId: string) => {
-    if (localBusyCardIds[card.id] || busyCardId === card.id || busyCardIds?.[card.id]) {
+    if (localBusyCardIds[card.id] || busyCardIds?.[card.id]) {
       return;
     }
     const note = (cardNotesById[card.id] ?? "").trim() || undefined;
@@ -1224,9 +1274,7 @@ export function ThreadConsole({
         ) : (
           <div className="space-y-4">
             {threadOpenCards.map((card) => {
-              const isCardBusy = Boolean(
-                localBusyCardIds[card.id] || busyCardId === card.id || busyCardIds?.[card.id],
-              );
+              const isCardBusy = Boolean(localBusyCardIds[card.id] || busyCardIds?.[card.id]);
               return (
                 <div
                   key={card.id}

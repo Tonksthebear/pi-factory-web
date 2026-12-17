@@ -1096,6 +1096,7 @@ export class DemoFactoryStore {
         thread?: string;
         taskKey?: string;
         task?: string;
+        role?: string;
         model?: string;
         provider?: string;
         reason?: string;
@@ -1107,6 +1108,14 @@ export class DemoFactoryStore {
           ok: false,
           op: name,
           message: "Specify either task or thread for swap-thread, not both",
+        };
+      }
+      const validRoles = new Set(["worker", "respondent", "orchestrator", "delegate", "lead"]);
+      if (p.role && !validRoles.has(p.role)) {
+        return {
+          ok: false,
+          op: name,
+          message: `Unsupported swap-thread role: ${p.role}`,
         };
       }
       const targetId =

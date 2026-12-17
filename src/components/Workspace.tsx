@@ -81,7 +81,7 @@ export function Workspace() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [createMode, setCreateMode] = useState<CreateDialogMode>(null);
   const [busyCardIds, setBusyCardIds] = useState<Record<string, boolean>>({});
-  const busyCardId = useMemo(() => Object.keys(busyCardIds)[0] ?? null, [busyCardIds]);
+  const busyCardIdsRef = useRef<Record<string, boolean>>({});
 
   const handleWsFrame = useCallback((frame: WsFrame) => {
     if (frame.type !== "event") return;
@@ -210,6 +210,10 @@ export function Workspace() {
 
   const handleDecideCard = useCallback(
     async (card: CardItem, optionId: string, note?: string): Promise<boolean> => {
+      if (busyCardIdsRef.current[card.id]) {
+        return false;
+      }
+      busyCardIdsRef.current = { ...busyCardIdsRef.current, [card.id]: true };
       setBusyCardIds((prev) => ({ ...prev, [card.id]: true }));
       try {
         const res = await opMutation.mutateAsync({
@@ -223,6 +227,9 @@ export function Workspace() {
         toast.error(err instanceof Error ? err.message : "Failed to record decision");
         return false;
       } finally {
+        const nextRef = { ...busyCardIdsRef.current };
+        delete nextRef[card.id];
+        busyCardIdsRef.current = nextRef;
         setBusyCardIds((prev) => {
           if (!prev[card.id]) return prev;
           const next = { ...prev };
@@ -439,7 +446,7 @@ export function Workspace() {
     <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
       <TicketDetailView
         taskKey={selectedTaskKey}
-        busyCardId={busyCardId}
+        busyCardIds={busyCardIds}
         onBack={() => setSelectedTaskKey(null)}
         onSelectTask={handleSelectTask}
         onOpenThread={handleOpenThread}
@@ -477,7 +484,7 @@ export function Workspace() {
             delegateNotes={filteredNotes}
             tasks={filteredTasks}
             projects={projects}
-            busyCardId={busyCardId}
+            busyCardIds={busyCardIds}
             onDecideCard={handleDecideCard}
             onOpenThread={handleOpenThread}
             onOpenTask={handleSelectTask}
@@ -575,7 +582,7 @@ export function Workspace() {
               <div className="p-4">
                 <TicketDetailView
                   taskKey={selectedTaskKey}
-                  busyCardId={busyCardId}
+                  busyCardIds={busyCardIds}
                   onBack={() => setSelectedTaskKey(null)}
                   onSelectTask={handleSelectTask}
                   onOpenThread={handleOpenThread}
@@ -590,7 +597,7 @@ export function Workspace() {
                   delegateNotes={filteredNotes}
                   tasks={filteredTasks}
                   projects={projects}
-                  busyCardId={busyCardId}
+                  busyCardIds={busyCardIds}
                   onDecideCard={handleDecideCard}
                   onOpenThread={handleOpenThread}
                   onOpenTask={handleSelectTask}
@@ -612,7 +619,7 @@ export function Workspace() {
                   thread={selectedThread}
                   task={selectedThreadTask}
                   openCards={allCards}
-                  busyCardId={busyCardId}
+                  busyCardIds={busyCardIds}
                   source={dataSource}
                   showBackButton
                   zoomed={consoleZoomed}

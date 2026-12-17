@@ -253,9 +253,14 @@ function mergeTranscriptEntries(
 }
 
 /**
- * Merges an older/baseline entry list with a newer/recent entry list while preserving
- * chronological order: entries from `older` that precede `newer` remain at the front,
- * matching IDs or `toolCallId`s are updated in place, and newer rows follow at the end.
+ * Merges an older/earlier entry window with a newer/authoritative entry window while
+ * preserving chronological order for both overlapping and disjoint windows.
+ *
+ * - Entries in `older` whose IDs are already present in `newer` stay at their position
+ *   in `newer` (so a slow HTTP window `[C, D]` merged with cache `[A, B, C, D, E]`
+ *   preserves `[A, B, C, D, E]` instead of moving `C, D` ahead of `A, B`).
+ * - Entries in `older` not yet in `newer` remain ahead of `newer` (preserving history
+ *   outside a recent reconnect snapshot), and `toolCallId` results merge cleanly.
  */
 function mergeOrderedTranscriptEntries(
   older: TranscriptEntry[],
@@ -263,7 +268,13 @@ function mergeOrderedTranscriptEntries(
 ): TranscriptEntry[] {
   if (older.length === 0) return [...newer];
   if (newer.length === 0) return [...older];
-  return mergeTranscriptEntries(older, newer);
+
+  const newerIds = new Set(newer.map((entry) => entry.id));
+  const preservedOlder = older.filter((entry) => !newerIds.has(entry.id));
+  if (preservedOlder.length === 0) {
+    return [...newer];
+  }
+  return mergeTranscriptEntries(preservedOlder, newer);
 }
 
 function applyUpdateToTranscript(

@@ -30,7 +30,7 @@ import { Button } from "./ui/Button";
 
 export interface TicketDetailViewProps {
   taskKey: string;
-  busyCardId: string | null;
+  busyCardIds: Readonly<Record<string, boolean>>;
   onBack: () => void;
   onSelectTask: (taskKey: string) => void;
   onOpenThread: (threadId: string) => void;
@@ -54,7 +54,7 @@ function checkOutcomeVariant(outcome: CheckOutcome) {
 
 export function TicketDetailView({
   taskKey,
-  busyCardId,
+  busyCardIds,
   onBack,
   onSelectTask,
   onOpenThread,
@@ -213,7 +213,7 @@ export function TicketDetailView({
                         key={option.id}
                         variant={option.suggested ? "primary" : "outline"}
                         size="sm"
-                        disabled={busyCardId === card.id}
+                        disabled={Boolean(busyCardIds[card.id])}
                         onClick={() => onDecideCard(card, option.id)}
                       >
                         {option.label}
