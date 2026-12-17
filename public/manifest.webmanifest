@@ -1,0 +1,8 @@
+{
+  "name": "pi-factory",
+  "short_name": "Factory",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#181a20",
+  "theme_color": "#181a20"
+}

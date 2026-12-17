@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #fafafc;
+  --surface: #ffffff;
+  --surface-muted: #f3f4f8;
+  --border: #e2e5ee;
+  --text: #181a20;
+  --text-muted: #5c6370;
+  --accent: #6d28d9;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14161b;
+    --surface: #1b1e25;
+    --surface-muted: #222630;
+    --border: #2e3442;
+    --text: #e5e7eb;
+    --text-muted: #9ca3af;
+    --accent: #a78bfa;
+  }
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
