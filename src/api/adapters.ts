@@ -15,6 +15,7 @@ import {
   type FactoryEvent,
   type FactoryOperationName,
   type GateCheckResult,
+  type GateQuestionResult,
   type GateReviewResult,
   type GateRun,
   type OperationPayload,
@@ -47,7 +48,8 @@ interface PipelineGateItemMeta {
   kind?: string;
   label?: string;
   command?: string;
-  askedOf?: string;
+  askedOfKind?: "human" | "agent" | string;
+  askedOfRole?: string;
 }
 
 interface PipelineStageMeta {
@@ -169,8 +171,7 @@ function hasChildrenDoneGate(pipelineJson: unknown): boolean {
   const stages = asArray(pipelineRec.stages);
   for (const stage of stages) {
     const stageRec = asRecord(stage);
-    const gateRec = asRecord(stageRec.gate);
-    const items = asArray(gateRec.items ?? stageRec.items);
+    const items = asArray(stageRec.gate);
     for (const item of items) {
       const itemRec = asRecord(item);
       const kind = asString(itemRec.kind ?? itemRec.type).toLowerCase();
@@ -464,18 +465,26 @@ function extractPipelineStagesMeta(raw: unknown): PipelineStageMeta[] {
     const sRec = asRecord(stage);
     const id = asString(sRec.id, `stage-${idx}`);
     const label = asString(sRec.label ?? sRec.name, id);
-    const gateRec = asRecord(sRec.gate);
     const gateItems = new Map<string, PipelineGateItemMeta>();
-    for (const rawItem of asArray(gateRec.items ?? sRec.items)) {
+    for (const rawItem of asArray(sRec.gate)) {
       const iRec = asRecord(rawItem);
       const itemId = asString(iRec.id);
       if (!itemId) continue;
+      const askedOfObj =
+        iRec.askedOf && typeof iRec.askedOf === "object" ? asRecord(iRec.askedOf) : null;
+      const askedOfKind = askedOfObj
+        ? asOptionalString(askedOfObj.kind)
+        : asOptionalString(iRec.askedOf);
+      const askedOfRole = askedOfObj
+        ? asOptionalString(askedOfObj.role ?? askedOfObj.label)
+        : undefined;
       gateItems.set(itemId, {
         id: itemId,
         kind: asOptionalString(iRec.kind ?? iRec.type),
         label: asOptionalString(iRec.label ?? iRec.name),
         command: asOptionalString(iRec.command),
-        askedOf: asOptionalString(iRec.askedOf ?? iRec.asked_of),
+        askedOfKind,
+        askedOfRole,
       });
     }
     return { id, label, gateItems };
@@ -536,20 +545,47 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
 
   const personCards = openCards.filter(isPersonHeldCard);
   const threads = asArray(rec.threads).map(adaptThread);
+  const rawProjects = asArray(rec.projects).map(adaptProject);
+  const projectNamesById = new Map(rawProjects.map((p) => [p.id, p.name]));
+  const delegateNotes = asArray(rec.delegateNotes).map((note) =>
+    adaptDelegateNote(note, projectNamesById),
+  );
 
-  const projects = asArray(rec.projects).map((item) => {
-    const project = adaptProject(item);
+  const projects = rawProjects.map((project) => {
     let delegate = project.delegate;
     if (!delegate) {
       const delegateThread = threads.find(
         (th) => th.role.toLowerCase() === "delegate" && th.projectId === project.id,
       );
       if (delegateThread) {
+        const delegateStatus = normalizeDelegateStatus(delegateThread.status);
+        let elapsedSeconds = delegateThread.elapsedSeconds ?? 0;
+        let activityIso: string | undefined;
+        if (elapsedSeconds === 0 && delegateStatus !== "idle") {
+          const noteTimes = delegateNotes
+            .filter((n) => n.projectId === project.id)
+            .map((n) => new Date(n.createdAt).getTime())
+            .filter((ms) => Number.isFinite(ms) && ms > 0);
+          const taskTimes = tasksWithGoals
+            .filter((t) => t.projectId === project.id)
+            .map((t) => new Date(t.updatedAt).getTime())
+            .filter((ms) => Number.isFinite(ms) && ms > 0);
+          const latestActivityMs =
+            noteTimes.length > 0
+              ? Math.max(...noteTimes)
+              : taskTimes.length > 0
+                ? Math.max(...taskTimes)
+                : 0;
+          if (latestActivityMs > 0) {
+            activityIso = new Date(latestActivityMs).toISOString();
+            elapsedSeconds = Math.max(0, Math.floor((Date.now() - latestActivityMs) / 1000));
+          }
+        }
         delegate = {
           name: delegateThread.title,
-          status: normalizeDelegateStatus(delegateThread.status),
-          startedAt: delegateThread.startedAt,
-          elapsedSeconds: delegateThread.elapsedSeconds ?? 0,
+          status: delegateStatus,
+          startedAt: activityIso ?? delegateThread.startedAt,
+          elapsedSeconds,
           currentFocus: delegateThread.lastMessagePreview,
         };
       }
@@ -566,16 +602,11 @@ export function adaptBootstrap(raw: unknown): BootstrapResponse {
     };
   });
 
-  const projectNamesById = new Map(projects.map((p) => [p.id, p.name]));
-
   const tasks = tasksWithGoals.map((task) => ({
     ...task,
     openCardCount: personCards.filter((c) => c.taskKey === task.key).length,
   }));
 
-  const delegateNotes = asArray(rec.delegateNotes).map((note) =>
-    adaptDelegateNote(note, projectNamesById),
-  );
   const pipelines = asArray(rec.pipelines).map(adaptPipeline);
 
   return {
@@ -760,6 +791,7 @@ function adaptDaemonGateRun(
 
   const checks: GateCheckResult[] = [];
   const reviews: GateReviewResult[] = [];
+  const questions: GateQuestionResult[] = [];
 
   for (const [rIdx, rawResult] of asArray(rec.results).entries()) {
     const res = asRecord(rawResult);
@@ -768,20 +800,25 @@ function adaptDaemonGateRun(
     const gateItem = stageMeta?.gateItems.get(itemId);
 
     if (kind === "question") {
-      const askedOf = gateItem?.askedOf;
-      const isHumanQuestion = isPersonTarget(askedOf);
-      const reviewerLabel = isHumanQuestion
-        ? asString(res.respondent, "Human question")
-        : asString(res.respondent ?? askedOf ?? gateItem?.label, "Reviewer");
-      reviews.push({
-        id: itemId,
-        reviewer: reviewerLabel,
-        outcome: normalizeReviewOutcome(res.outcome),
-        summary: asString(res.output ?? res.summary),
-        findings: Array.isArray(res.findings)
-          ? res.findings.map((f) => asString(f)).filter(Boolean)
-          : undefined,
-      });
+      if (isPersonTarget(gateItem?.askedOfKind)) {
+        questions.push({
+          id: itemId,
+          label: asString(gateItem?.label, itemId),
+          respondent: asString(res.respondent, "Human"),
+          outcome: asString(res.outcome, "pending"),
+          summary: asString(res.output ?? res.summary),
+        });
+      } else {
+        reviews.push({
+          id: itemId,
+          reviewer: asString(res.respondent ?? gateItem?.askedOfRole ?? gateItem?.label, "Reviewer"),
+          outcome: normalizeReviewOutcome(res.outcome),
+          summary: asString(res.output ?? res.summary),
+          findings: Array.isArray(res.findings)
+            ? res.findings.map((f) => asString(f)).filter(Boolean)
+            : undefined,
+        });
+      }
     } else {
       checks.push({
         id: itemId,
@@ -807,6 +844,7 @@ function adaptDaemonGateRun(
           : undefined,
     checks,
     reviews,
+    ...(questions.length > 0 ? { questions } : {}),
   };
 }
 
@@ -951,74 +989,80 @@ export function formatOperationPayload(
   payload: OperationPayload,
 ): Record<string, unknown> {
   if (name === "create-task") {
-    const { projectId, pipeline, ...rest } = payload as CreateTaskPayload;
+    const { projectId, pipeline, ...rest } = payload as Partial<CreateTaskPayload> &
+      Record<string, unknown>;
     return {
       ...rest,
-      project: projectId,
+      ...(projectId !== undefined ? { project: projectId } : {}),
       ...(pipeline ? { pipelineId: pipeline } : {}),
     };
   }
 
   if (name === "create-ticket") {
-    const { projectId, ...rest } = payload as CreateTicketPayload;
+    const { projectId, ...rest } = payload as Partial<CreateTicketPayload> &
+      Record<string, unknown>;
     return {
       ...rest,
-      project: projectId,
+      ...(projectId !== undefined ? { project: projectId } : {}),
     };
   }
 
   if (name === "decide") {
-    const { cardId, optionId, ...rest } = payload as DecidePayload;
+    const { cardId, optionId, ...rest } = payload as Partial<DecidePayload> &
+      Record<string, unknown>;
     return {
       ...rest,
-      card: cardId,
-      option: optionId,
+      ...(cardId !== undefined ? { card: cardId } : {}),
+      ...(optionId !== undefined ? { option: optionId } : {}),
     };
   }
 
   if (name === "pause" || name === "resume" || name === "cancel") {
-    const { taskKey, ...rest } = payload as TaskKeyPayload;
+    const { taskKey, ...rest } = payload as Partial<TaskKeyPayload> & Record<string, unknown>;
     return {
       ...rest,
-      key: taskKey,
+      ...(taskKey !== undefined ? { key: taskKey } : {}),
     };
   }
 
   if (name === "tell") {
-    const { threadId, text, ...rest } = payload as TellPayload;
+    const { threadId, text, ...rest } = payload as Partial<TellPayload> & Record<string, unknown>;
     return {
       ...rest,
-      thread: threadId,
-      text,
+      ...(threadId !== undefined ? { thread: threadId } : {}),
+      ...(text !== undefined ? { text } : {}),
     };
   }
 
   if (name === "steer" || name === "message") {
-    const { taskKey, threadId, text, ...rest } = payload as SteerOrMessagePayload;
+    const { taskKey, threadId, text, ...rest } = payload as Partial<SteerOrMessagePayload> &
+      Record<string, unknown>;
     return {
       ...rest,
-      key: taskKey,
-      text,
-      ...(threadId ? { thread: threadId } : {}),
+      ...(taskKey !== undefined ? { key: taskKey } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(threadId !== undefined ? { thread: threadId } : {}),
     };
   }
 
   if (name === "swap-thread") {
-    const { taskKey, threadId, ...rest } = payload as SwapThreadPayload;
+    const { taskKey, threadId, ...rest } = payload as Partial<SwapThreadPayload> &
+      Record<string, unknown>;
     return {
       ...rest,
-      ...(taskKey ? { task: taskKey } : {}),
-      ...(threadId ? { thread: threadId } : {}),
+      ...(taskKey !== undefined ? { task: taskKey } : {}),
+      ...(threadId !== undefined ? { thread: threadId } : {}),
     };
   }
 
   if (name === "tell-person") {
-    const { projectId, taskKey, text, ...rest } = payload as TellPersonPayload;
+    const { projectId, taskKey, text, ...rest } = payload as Partial<TellPersonPayload> &
+      Record<string, unknown>;
     return {
       ...rest,
-      project: projectId,
-      text,
-      ...(taskKey ? { key: taskKey } : {}),
+      ...(projectId !== undefined ? { project: projectId } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(taskKey !== undefined ? { key: taskKey } : {}),
     };
   }
 

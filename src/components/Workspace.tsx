@@ -40,14 +40,14 @@ function connectionBadge(
   state: ConnectionState,
   offlineFallback: boolean,
 ): { label: string; variant: "success" | "warning" | "muted" | "accent" } {
-  if (state === "connected") {
-    return { label: "Live", variant: "success" };
-  }
   if (state === "demo") {
     return { label: "Demo mode", variant: "accent" };
   }
   if (offlineFallback) {
     return { label: "Offline · demo", variant: "warning" };
+  }
+  if (state === "connected") {
+    return { label: "Live", variant: "success" };
   }
   if (state === "reconnecting") {
     return { label: "Reconnecting", variant: "warning" };

@@ -56,6 +56,7 @@ export {
   type FactoryEvent,
   type FactoryOperationName,
   type GateCheckResult,
+  type GateQuestionResult,
   type GateReviewResult,
   type GateRun,
   type OperationPayload,

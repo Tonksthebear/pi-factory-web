@@ -381,6 +381,27 @@ export function TicketDetailView({
                   ))}
                 </div>
               )}
+
+              {run.questions && run.questions.length > 0 && (
+                <div className="space-y-1.5">
+                  {run.questions.map((question) => (
+                    <div
+                      key={question.id}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg)]/50 px-3 py-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[var(--text)]">
+                          {question.label} · {question.respondent}
+                        </span>
+                        <Badge variant="default">human decision: {question.outcome}</Badge>
+                      </div>
+                      {question.summary && (
+                        <p className="mt-1 text-xs text-[var(--text-muted)]">{question.summary}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ))}
         </section>

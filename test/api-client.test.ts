@@ -83,7 +83,7 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
                     {
                       id: "wait",
                       label: "Children done",
-                      gate: { items: [{ id: "cd", kind: "children-done" }] },
+                      gate: [{ id: "cd", kind: "children-done" }],
                     },
                   ],
                 }),
@@ -162,7 +162,6 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
                 role: "delegate",
                 model: "claude-sonnet-4",
                 state: "running",
-                elapsedMs: 900_000,
                 tokens: { input: 900, output: 150, total: 1050 },
               },
               {
@@ -237,13 +236,21 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
                   {
                     id: "verify",
                     label: "Verify",
-                    gate: {
-                      items: [
-                        { id: "checks-1", kind: "check", label: "Unit tests", command: "npm test" },
-                        { id: "rev-1", kind: "question", label: "Independent review", askedOf: "reviewer" },
-                        { id: "q-human", kind: "question", label: "Release sign-off", askedOf: "person" },
-                      ],
-                    },
+                    gate: [
+                      { id: "checks-1", kind: "check", label: "Unit tests", command: "npm test" },
+                      {
+                        id: "rev-1",
+                        kind: "question",
+                        label: "Independent review",
+                        askedOf: { kind: "agent", role: "reviewer" },
+                      },
+                      {
+                        id: "q-human",
+                        kind: "question",
+                        label: "Release sign-off",
+                        askedOf: { kind: "human" },
+                      },
+                    ],
                   },
                 ],
               },
@@ -363,7 +370,7 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
     expect(bootstrap.source).toBe("live");
     expect(bootstrap.projects[0]!.openCardCount).toBe(1);
     expect(bootstrap.projects[0]!.delegate?.name).toBe("acme-lead");
-    expect(bootstrap.projects[0]!.delegate?.elapsedSeconds).toBe(900);
+    expect(bootstrap.projects[0]!.delegate?.elapsedSeconds).toBeGreaterThan(0);
     // Exact project binding prevents proj-other's delegate from matching proj-acme
     expect(bootstrap.projects[1]!.delegate?.name).toBe("watching acme-api mirror");
 
@@ -403,9 +410,12 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
     expect(detail.gateRuns[0]!.startedAt).toBe(new Date(1765993000000).toISOString());
     expect(detail.gateRuns[0]!.finishedAt).toBe(new Date(1765993600000).toISOString());
     expect(detail.gateRuns[0]!.checks[0]!.name).toBe("Unit tests");
-    expect(detail.gateRuns[0]!.reviews).toHaveLength(2);
+    expect(detail.gateRuns[0]!.checks[0]!.command).toBe("npm test");
+    expect(detail.gateRuns[0]!.reviews).toHaveLength(1);
     expect(detail.gateRuns[0]!.reviews[0]!.reviewer).toBe("Reviewer");
-    expect(detail.gateRuns[0]!.reviews[1]!.reviewer).toBe("Owner");
+    expect(detail.gateRuns[0]!.questions).toHaveLength(1);
+    expect(detail.gateRuns[0]!.questions![0]!.label).toBe("Release sign-off");
+    expect(detail.gateRuns[0]!.questions![0]!.respondent).toBe("Owner");
     expect(detail.openCards).toHaveLength(1);
     expect(detail.threads[0]!.id).toBe("thr-acme-12");
     expect(detail.threads[0]!.role).toBe("builder");
@@ -474,6 +484,16 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
       taskKey: "ACME-12",
     });
 
+    // Raw daemon payloads are preserved without overwriting keys with undefined
+    await client.runOperation("create-task", {
+      project: "proj-acme",
+      title: "Raw task",
+      brief: "Raw brief",
+    });
+    await client.runOperation("decide", { card: "c-raw", option: "opt-raw" });
+    await client.runOperation("pause", { key: "ACME-12" });
+    await client.runOperation("tell", { thread: "thr-raw", text: "Raw text" });
+
     expect(sentBodies).toEqual([
       {
         url: "http://127.0.0.1:4310/api/op/create-task",
@@ -505,6 +525,22 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
       {
         url: "http://127.0.0.1:4310/api/op/tell-person",
         body: { project: "proj-acme", text: "Ready for review", key: "ACME-12" },
+      },
+      {
+        url: "http://127.0.0.1:4310/api/op/create-task",
+        body: { project: "proj-acme", title: "Raw task", brief: "Raw brief" },
+      },
+      {
+        url: "http://127.0.0.1:4310/api/op/decide",
+        body: { card: "c-raw", option: "opt-raw" },
+      },
+      {
+        url: "http://127.0.0.1:4310/api/op/pause",
+        body: { key: "ACME-12" },
+      },
+      {
+        url: "http://127.0.0.1:4310/api/op/tell",
+        body: { thread: "thr-raw", text: "Raw text" },
       },
     ]);
 
@@ -699,5 +735,102 @@ describe("FactoryClient daemon 26bb700 contract and WebSocket layer", () => {
     await waitFor(() => {
       expect(getByText(/1\.0\.2/)).toBeInTheDocument();
     });
+  });
+
+  it("recovers from demo fallback when WS stays open and guards close inside fallback listener", async () => {
+    MockWebSocket.instances = [];
+    let failBootstrap = true;
+
+    const fetchMock: typeof fetch = async () => {
+      if (failBootstrap) {
+        throw new TypeError("Transient network error");
+      }
+      return new Response(
+        JSON.stringify({
+          projects: [],
+          tasks: [],
+          openCards: [],
+          delegateNotes: [],
+          threads: [],
+          pipelines: [],
+          version: "2.2.0-recovered",
+        }),
+        { status: 200 },
+      );
+    };
+
+    const client = new FactoryClient({
+      baseUrl: "http://127.0.0.1:4310",
+      demo: false,
+      allowDemoFallback: true,
+      fetchImpl: fetchMock,
+      webSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function Harness() {
+      const { data } = useBootstrap();
+      const { offlineFallback } = useFactoryRealtime(null);
+      return createElement("div", null, `${offlineFallback ? "fallback" : "live"}:${data?.version ?? ""}`);
+    }
+
+    const { getByText } = render(
+      createElement(
+        QueryClientProvider,
+        { client: queryClient },
+        createElement(FactoryClientProvider, { client, children: createElement(Harness) }),
+      ),
+    );
+
+    await waitFor(() => {
+      expect(getByText(/fallback:.*demo/)).toBeInTheDocument();
+    });
+
+    // WS stays open while daemon recovers; next WS event triggers live bootstrap recovery
+    failBootstrap = false;
+    const ws = MockWebSocket.instances[0]!;
+    act(() => {
+      ws.emitMessage({
+        type: "event",
+        event: { id: "e-rec", kind: "task_updated", body: "Recovered" },
+      });
+    });
+
+    await waitFor(() => {
+      expect(getByText("live:2.2.0-recovered")).toBeInTheDocument();
+    });
+
+    // Guard check: closing inside onOfflineFallbackChange during socket.onopen blocks "connected"
+    MockWebSocket.instances = [];
+    const client2 = new FactoryClient({
+      baseUrl: "http://127.0.0.1:4310",
+      demo: false,
+      allowDemoFallback: true,
+      fetchImpl: async () => {
+        throw new TypeError("offline");
+      },
+      webSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+    });
+    await expect(client2.getBootstrapForSource("live")).rejects.toBeInstanceOf(TypeError);
+    expect(client2.isOfflineFallback()).toBe(true);
+
+    const states: string[] = [];
+    let handleRef: ReturnType<FactoryClient["connectWebSocket"]> | null = null;
+    client2.onOfflineFallbackChange((fallback) => {
+      if (!fallback) {
+        handleRef?.close();
+      }
+    });
+    handleRef = client2.connectWebSocket({
+      onFrame: () => undefined,
+      onStateChange: (s) => states.push(s),
+    });
+
+    MockWebSocket.instances[0]!.emitOpen();
+    expect(states).not.toContain("connected");
+    expect(handleRef.getState()).toBe("disconnected");
   });
 });

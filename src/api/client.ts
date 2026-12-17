@@ -167,10 +167,7 @@ export class FactoryClient {
     return error instanceof TypeError;
   }
 
-  async getBootstrapForSource(source: DataSource): Promise<BootstrapResponse> {
-    if (source === "demo") {
-      return this.demoStore.getBootstrap();
-    }
+  private async fetchLiveBootstrap(): Promise<BootstrapResponse> {
     try {
       const raw = await this.requestJson<unknown>("/api/bootstrap");
       this.setOfflineFallback(false);
@@ -183,17 +180,21 @@ export class FactoryClient {
     }
   }
 
+  async getBootstrapForSource(source: DataSource): Promise<BootstrapResponse> {
+    if (source === "demo") {
+      return this.demoStore.getBootstrap();
+    }
+    return this.fetchLiveBootstrap();
+  }
+
   async getBootstrap(): Promise<BootstrapResponse> {
     if (this.explicitDemoMode) {
       return this.demoStore.getBootstrap();
     }
     try {
-      const raw = await this.requestJson<unknown>("/api/bootstrap");
-      this.setOfflineFallback(false);
-      return adaptBootstrap(raw);
+      return await this.fetchLiveBootstrap();
     } catch (error) {
-      if (this.canFallbackOnError(error)) {
-        this.setOfflineFallback(true);
+      if (this.offlineFallback) {
         return this.demoStore.getBootstrap();
       }
       throw error;
@@ -353,6 +354,10 @@ export class FactoryClient {
         socketOpen = true;
         attempt = 0;
         this.setOfflineFallback(false);
+        if (closed) {
+          socket?.close();
+          return;
+        }
         updateState("connected");
         if (closed) return;
         if (subscribedThreadId) {

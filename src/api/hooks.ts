@@ -195,6 +195,14 @@ export function useFactoryRealtime(
         }
       },
       onFrame: (frame) => {
+        if (client.isOfflineFallback()) {
+          void queryClient
+            .fetchQuery({
+              queryKey: factoryQueryKeys.bootstrap("live"),
+              queryFn: () => client.getBootstrapForSource("live"),
+            })
+            .catch(() => undefined);
+        }
         if (frame.type === "event") {
           void queryClient.invalidateQueries({ queryKey: factoryQueryKeys.bootstrap("live") });
           if (frame.event.taskKey) {

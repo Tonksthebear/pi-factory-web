@@ -161,6 +161,14 @@ export interface GateReviewResult {
   findings?: string[];
 }
 
+export interface GateQuestionResult {
+  id: string;
+  label: string;
+  respondent: string;
+  outcome: string;
+  summary: string;
+}
+
 export interface GateRun {
   round: number;
   stage: string;
@@ -169,6 +177,7 @@ export interface GateRun {
   finishedAt?: string;
   checks: GateCheckResult[];
   reviews: GateReviewResult[];
+  questions?: GateQuestionResult[];
 }
 
 export interface TaskDependency {
